@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Squeebo settings</title>
+  <!-- Synchronous early theme — runs before <body> paints so dark-mode users
+       never see a white flash. Pulls from chrome.storage.local "theme". -->
+  <script>
+    (function () {
+      try {
+        chrome.storage.local.get("theme", function (s) {
+          var pref = (s && s.theme) || "system";
+          var eff = pref === "dark" ? "dark"
+                 : pref === "light" ? "light"
+                 : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+          document.documentElement.setAttribute("data-theme", eff);
+        });
+      } catch (e) { /* storage unavailable — falls back to light */ }
+    })();
+  </script>
+  <style>
+    :root {
+      --bg:           #f6f1e9;
+      --bg-elevated: #f6f1e9;
+      --bg-hover:    #eee5d9;
+      --text:        #172b48;
+      --text-muted:  #4f5c70;
+      --text-faint:  #4f5c70;
+      --border:      rgba(0, 0, 0, 0.10);
+      --border-input: rgba(0, 0, 0, 0.12);
+      --primary:     #172b48;
+      --on-primary:  #f6f1e9;
+      --primary-hover: #253d5b;
+      --primary-tint: rgba(153, 61, 60, 0.06);
+      --primary-ring: rgba(153, 61, 60, 0.12);
+      --success:     #993d3c;
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.06);
+      --shadow-btn:  0 4px 12px rgba(153, 61, 60, 0.25);
+    }
+    html[data-theme="dark"] {
+      --bg:           #15243a;
+      --bg-elevated: #22344d;
+      --bg-hover:    #30425b;
+      --text:        #f6f1e9;
+      --text-muted:  #cbc4bc;
+      --text-faint:  #cbc4bc;
+      --border:      rgba(255, 255, 255, 0.12);
+      --border-input: rgba(255, 255, 255, 0.15);
+      --primary:     #ebddd0;
+      --on-primary:  #172b48;
+      --primary-hover: #f6f1e9;
+      --primary-tint: rgba(153, 61, 60, 0.18);
+      --primary-ring: rgba(153, 61, 60, 0.22);
+      --success:     #efaaa1;
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.4);
+      --shadow-btn:  0 4px 12px rgba(153, 61, 60, 0.35);
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      max-width: 540px;
+      margin: 40px auto;
+      padding: 0 20px;
+      color: var(--text);
+      background: var(--bg);
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    h1 img { width: 32px; height: 32px; }
+    h1 { display: flex; align-items: center; gap: 10px; color: var(--success); margin-bottom: 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.01em; }
+    .sub { color: var(--text-muted); margin-top: 0; font-size: 14px; line-height: 1.6; }
+    .section { margin-top: 28px; }
+    .section-title {
+      font-weight: 600; font-size: 11px; color: var(--text-faint);
+      text-transform: uppercase; letter-spacing: 0.08em;
+      margin-bottom: 10px;
+    }
+    input {
+      width: 100%; margin-top: 6px; padding: 10px 12px; font-size: 14px;
+      border: 1px solid var(--border-input); border-radius: 10px; background: var(--bg-elevated);
+      box-sizing: border-box; color: var(--text);
+      transition: border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+    input:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 4px var(--primary-ring);
+    }
+    .mode-grid {
+      display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 6px;
+    }
+    .mode-card {
+      display: flex; align-items: flex-start; gap: 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      cursor: pointer;
+      transition: border-color 0.18s ease, background 0.18s ease;
+    }
+    .mode-card:hover { border-color: rgba(153, 61, 60, 0.4); background: var(--bg-hover); }
+    .mode-card.active {
+      border-color: var(--primary);
+      background: var(--primary-tint);
+      box-shadow: var(--shadow-card);
+    }
+    .mode-card input[type="radio"] {
+      width: auto; margin: 4px 0 0 0; padding: 0;
+      accent-color: var(--primary);
+    }
+    .mode-card .mode-icon { font-size: 22px; line-height: 1; flex-shrink: 0; margin-top: 2px; }
+    .mode-card .mode-body { flex: 1; }
+    .mode-card .mode-label { font-weight: 600; font-size: 14px; color: var(--text); }
+    .mode-card .mode-desc { font-size: 12px; color: var(--text-muted); margin-top: 2px; line-height: 1.5; }
+    button {
+      margin-top: 24px; background: var(--primary); color: var(--on-primary); border: none;
+      padding: 11px 22px; border-radius: 999px; font-size: 14px;
+      font-weight: 600; cursor: pointer;
+      box-shadow: var(--shadow-btn);
+      transition: background 0.18s ease, transform 0.1s ease;
+    }
+    button:hover { background: var(--primary-hover); }
+    button:active { transform: translateY(1px); }
+    .saved {
+      color: var(--success); margin-left: 12px; font-size: 13px;
+      opacity: 0; transition: opacity 0.18s ease;
+    }
+    .saved.show { opacity: 1; }
+    .footer { margin-top: 32px; font-size: 11px; color: var(--text-faint); text-align: right; }
+
+    /* Theme picker — 3 chip buttons for Light / Dark / System */
+    .theme-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .theme-chip {
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 4px; padding: 10px 8px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      color: var(--text);
+      font-size: 13px; font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.18s ease, background 0.18s ease;
+      margin-top: 0;
+      box-shadow: none;
+    }
+    .theme-chip:hover { border-color: rgba(153, 61, 60, 0.4); background: var(--bg-hover); }
+    .theme-chip.active {
+      border-color: var(--primary);
+      background: var(--primary-tint);
+      color: var(--primary);
+      box-shadow: var(--shadow-card);
+    }
+    .theme-chip .icon { font-size: 18px; line-height: 1; }
+    .theme-chip .label { font-size: 12px; }
+
+    /* ─── Polish layer ─────────────────────────────────────────────
+       Smoother transitions, subtle press feedback, depth shadows.
+       Reduced-motion query at the bottom disables all motion.
+       ─────────────────────────────────────────────────────────────── */
+    :root {
+      --ease:        cubic-bezier(0.2, 0.8, 0.2, 1);
+      --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+      --dur-fast:    120ms;
+      --dur-base:    180ms;
+    }
+    button, .theme-chip, .mode-card, input {
+      transition:
+        background-color var(--dur-base) var(--ease),
+        color var(--dur-base) var(--ease),
+        border-color var(--dur-base) var(--ease),
+        box-shadow var(--dur-base) var(--ease),
+        transform var(--dur-fast) var(--ease);
+    }
+    button:active, .theme-chip:active { transform: scale(0.97); }
+    .mode-card:hover { transform: translateY(-1px); }
+    .mode-card:active { transform: translateY(0) scale(0.99); }
+
+    /* Visible focus ring for keyboard navigation */
+    button:focus-visible, .theme-chip:focus-visible,
+    .mode-card:focus-visible, input:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+      box-shadow: 0 0 0 4px var(--primary-ring);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.001ms !important;
+        transition-duration: 0.001ms !important;
+        transition-delay: 0ms !important;
+      }
+      button:active, .theme-chip:active,
+      .mode-card:hover, .mode-card:active { transform: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <h1><img src="icon48.png" alt="">Squeebo settings</h1>
+  <p class="sub">Pick how Squeebo scans by default and how it looks. You can switch scan mode per question from the chatbox.</p>
+
+  <div class="section">
+    <div class="section-title">Appearance</div>
+    <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="Theme">
+      <button type="button" class="theme-chip" data-theme="light" aria-pressed="false">
+        <span class="icon">☀️</span>
+        <span class="label">Light</span>
+      </button>
+      <button type="button" class="theme-chip" data-theme="dark" aria-pressed="false">
+        <span class="icon">🌙</span>
+        <span class="label">Dark</span>
+      </button>
+      <button type="button" class="theme-chip" data-theme="system" aria-pressed="false">
+        <span class="icon">🖥️</span>
+        <span class="label">System</span>
+      </button>
+    </div>
+    <div class="hint">System follows your OS preference. Applies to the chatbox, modal, stash, and this page.</div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">Default scan mode</div>
+    <div class="mode-grid" id="modeGrid">
+      <label class="mode-card" data-mode="page">
+        <input type="radio" name="defaultScanMode" value="page" />
+        <span class="mode-icon">📄</span>
+        <div class="mode-body">
+          <div class="mode-label">This page</div>
+          <div class="mode-desc">Search the page you’re reading.</div>
+        </div>
+      </label>
+      <label class="mode-card" data-mode="deep">
+        <input type="radio" name="defaultScanMode" value="deep" />
+        <span class="mode-icon">🌐</span>
+        <div class="mode-body">
+          <div class="mode-label">Whole site</div>
+          <div class="mode-desc">Search related pages on this site. Takes longer.</div>
+        </div>
+      </label>
+    </div>
+  </div>
+
+  <button id="saveBtn">Save settings</button>
+  <span id="saved" class="saved">Saved ✓</span>
+
+  <div class="footer">Squeebo v0.9.9</div>
+
+  <script src="options.js"></script>
+</body>
+</html>
