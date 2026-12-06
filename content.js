@@ -97,15 +97,7 @@
   let streamRenderTimer = 0;
   let quoteVerifications = [];
 
-  // ----- Deep Scan memory map ------------------------------------------
-  // After a Deep Scan completes, we cache what was discovered: page list +
-  // verbatim snippets the answer cited. Follow-up questions don't re-crawl
-  // — the existing conversation history already carries the page text — but
-  // having a structured memory map lets us:
-  //   1. Show the user "I scanned 8 pages, here's what they were about"
-  //   2. Display "Checking scanned results…" instead of "Scanning site…"
-  //   3. Detect when a question refers to one specific cached page
-  // Conversation context stays in the content script's isolated world.
+  // Site scan context stays in memory so follow-ups can reuse it.
   let scanMemory = null;
   try { sessionStorage.removeItem("__squeebo_scan_memory_v1"); } catch (_) {}
 
@@ -1059,9 +1051,7 @@
       if (!inQuote) return;
       if (jumpQuotes) {
         const fullText = quoteBuffer.join(" ").replace(/\s+/g, " ").trim();
-        // Verbatim preview text intentionally omitted — pill is now a clean
-        // "Jump to source" button. The exact phrase still lives on the
-        // data-quote attribute so the jump-to-source handler can find it.
+        // Keep the quoted text available to the source-jump handler.
         out.push(
           `<button class="quote-jump" type="button" data-quote="${escapeHtml(fullText)}" ` +
           `title="Click to find this passage on the page">` +
@@ -1180,10 +1170,7 @@
       }
       .corner > * { pointer-events: auto; }
 
-      /* In-UI mascot is intentionally hidden — the squid logo is reserved for
-         the Chrome extension icon and product marketing only. The element is
-         left in the DOM so JS event listeners (drag, click, blink, scan FX)
-         don't error. */
+      /* The toolbar icon is the visible mascot. */
       .corner .mascot { display: none !important; }
       .mascot {
         width: 88px; height: 88px; cursor: grab;
@@ -2901,14 +2888,7 @@
         border-color: rgba(255, 255, 255, 0.10) !important;
       }
 
-      /* ════════════════════════════════════════════════════════════════
-         DARK MODE — ANSWER MODAL fixes
-         The question header at the top of the modal had a hardcoded
-         light-grey background (#eee5d9) so the italic question text
-         was invisible on the dark surface. Plus a sweep of other modal
-         elements with light-mode hardcodes.
-         ════════════════════════════════════════════════════════════════ */
-      /* Question header — was the screenshot's "white on white" bug */
+      /* Answer panel in dark mode. */
       .root[data-theme="dark"] .modal-question {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #f0e9e0 !important;
@@ -4120,7 +4100,7 @@
     ui.go.addEventListener("click", runQuery);
     ui.prompt.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
-      // Enter alone submits (matches ChatGPT / Slack / Discord convention).
+      // Enter submits the question.
       // Shift+Enter inserts a newline. Cmd/Ctrl+Enter kept as a power-user
       // alias so existing muscle memory still works.
       if (e.key === "Enter" && !e.shiftKey) {
@@ -4213,12 +4193,7 @@
       flash(ui.stashSave, "Copied + saved ✓");
     });
     ui.again.addEventListener("click", () => { ui.prompt.value = ""; setState("expanded"); });
-    // Settings link removed from chrome — was `ui.opt.addEventListener(...)`.
-    // Options page is still reachable via chrome://extensions if needed.
-
-    // Mini-handle click — re-expands the chatbox without going to the toolbar
-    // Wire drag-and-drop for the centered chatbox and the mini handle so users
-    // can park them wherever they want. Position persists to localStorage.
+    // Persist the chatbox and mini handle positions per site.
     makeDraggable({
       target: ui.cornerEl,
       handle: $(".card-drag-handle"),
@@ -4867,9 +4842,7 @@
   }
 
   function renderTagFilter() {
-    // Tag filter row hidden in the minimal UI. Tags still exist on the data
-    // model but aren't surfaced in the chrome — restore this function from
-    // git history if you want them back.
+    // Tags are retained on saved items even when the filter is hidden.
     if (!ui) return;
     ui.ssTagFilter.classList.remove("show");
     if (stashTagFilter) stashTagFilter = "";
@@ -4999,9 +4972,6 @@
     when.textContent = "· " + timeAgo(item.savedAt || Date.now());
     meta.appendChild(when);
     wrap.appendChild(meta);
-
-    // Tag chips intentionally hidden — opt-in via the data model only.
-    // To re-enable, restore the buildTagsRow block from git history.
 
     // Action buttons
     const acts = document.createElement("div");
@@ -6007,12 +5977,6 @@
     ui.modalBadge.style.display = "none";
     ui.modalQuestion.textContent = prompt;
     ui.modalQuestion.classList.add("show");
-    // Differentiated loading copy per the 2-mode UX spec:
-    //   • This page → fast, near-instant feel
-    //   • Deep scan first run → "Scanning site…"
-    //   • Deep scan with memory already cached → still "Scanning site…"
-    //     because the INITIAL turn is a fresh scan; follow-ups get
-    //     "Checking scanned results…" handled in runFollowUp().
     ui.modalThinkingText.textContent =
       scope === "stash" ? "Searching your list…"
     : scope === "site"  ? "Scanning site…"
@@ -6933,19 +6897,7 @@
     });
   }
 
-  // ─────────────────────────────────────────────────────────────────
-  // MULTI-PHRASE JUMP MATCHING
-  //
-  // The user complaint "not capturing everything" comes from snippets that
-  // are actually a list / multi-paragraph block. The original matcher only
-  // gets a single hit, the block-expander stops at that one hit's leaf
-  // container, and the highlight covers a fraction of what was saved.
-  //
-  // detectSnippetShape() + splitSnippetIntoPhrases() carve the saved text
-  // into its natural pieces so each can be matched independently. The
-  // marks accumulate, then applyBlockHighlight() climbs to the smallest
-  // container that wraps *all* of them — giving the full list / section.
-  // ─────────────────────────────────────────────────────────────────
+  // Match lists and multi-paragraph snippets one phrase at a time.
   function detectSnippetShape(text) {
     const t = String(text || "").trim();
     if (!t) return "empty";

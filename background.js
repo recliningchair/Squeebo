@@ -453,10 +453,7 @@ async function handleQuery(msg, sender) {
       : "Couldn't extract any text from this page or attachments." };
   }
 
-  // RELEVANCE RANKING — for site-wide crawls, score each page's TF-IDF overlap
-  // with the user's prompt and keep only the top-N (default 7). Massively
-  // sharpens Claude's context window for site queries: 20 pages of noise
-  // diluting one good answer becomes 7 pages of mostly-on-target content.
+  // Rank site results by TF-IDF overlap and keep the seven most relevant pages.
   if (scope === "site" && pages.length > 7) {
     pages = rankPagesByQuery(prompt, pages, 7);
   }
