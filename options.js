@@ -1,8 +1,5 @@
 const $ = (id) => document.getElementById(id);
 
-// ─── Theme system ─────────────────────────────────────────────────────
-// Stored in chrome.storage.local under "theme" — "light" | "dark" | "system".
-// "system" follows OS prefers-color-scheme. Default is "system" if unset.
 function effectiveTheme(pref) {
   if (pref === "light") return "light";
   if (pref === "dark") return "dark";
@@ -13,7 +10,6 @@ function effectiveTheme(pref) {
 function applyTheme(pref) {
   const eff = effectiveTheme(pref);
   document.documentElement.setAttribute("data-theme", eff);
-  // Update chip active state
   document.querySelectorAll(".theme-chip").forEach((chip) => {
     const active = chip.dataset.theme === pref;
     chip.classList.toggle("active", active);
@@ -36,7 +32,6 @@ function saveTheme(pref) {
 
 function load() {
   chrome.storage.local.get("defaultScanMode", (s) => {
-    // Legacy "quick" preference migrates to "deep" (Quick scan was removed).
     let mode = s.defaultScanMode;
     if (mode === "quick") mode = "deep";
     if (mode !== "page" && mode !== "deep") mode = "page";
@@ -62,7 +57,6 @@ function save() {
     saved.classList.add("show");
     setTimeout(() => saved.classList.remove("show"), 1400);
   });
-  // Notify any open content script tabs that the default changed
   try {
     chrome.tabs.query({}, (tabs) => {
       tabs.forEach((t) => {
@@ -74,7 +68,6 @@ function save() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  // Apply theme FIRST to avoid a flash of light-mode on dark-preference users
   loadTheme();
   load();
   document.querySelectorAll('input[name="defaultScanMode"]').forEach((r) => {
@@ -84,7 +77,6 @@ document.addEventListener("DOMContentLoaded", () => {
     chip.addEventListener("click", () => saveTheme(chip.dataset.theme));
   });
   $("saveBtn").addEventListener("click", save);
-  // React to OS theme changes when user is on "system"
   try {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       chrome.storage.local.get("theme", (s) => {

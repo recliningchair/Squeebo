@@ -1,12 +1,8 @@
-// Squeebo content script — v0.9.3 (consolidated)
 
 (function () {
   if (window.__squeeboInstalled) return;
   window.__squeeboInstalled = true;
 
-  // ====================================================================
-  // STATE
-  // ====================================================================
   const VERSION = "v0.9.9";
   const STORAGE_KEY = "__squeebo_pos";
   const STREAM_RENDER_INTERVAL_MS = 75;
@@ -15,11 +11,10 @@
   const SQUEEBO_DEBUG = false;
   const dlog = SQUEEBO_DEBUG ? console.log.bind(console, "[Squeebo]") : () => {};
   const dwarn = SQUEEBO_DEBUG ? console.warn.bind(console, "[Squeebo]") : () => {};
-  // Errors always log — they're user-facing diagnostic info.
   const derror = console.error.bind(console, "[Squeebo]");
 
   let host = null, shadow = null, ui = null;
-  let state = "hidden";          // hidden | mini | expanded | scanning | results
+  let state = "hidden";          
   let lastAnswer = "";
   let lastSources = [];
   let lastQuestion = "";
@@ -36,27 +31,18 @@
   let modalSelection = "";
   let activeFlashcard = -1;
 
-  // Stash 2.0 state
-  const STASH_CAP = 200;            // hard cap on UNPINNED items; pinned items don't count toward this
-  const UNDO_MS = 6000;             // undo grace period after Remove
-  let stashSearch = "";             // current search text
-  let stashSort = "newest";         // newest | oldest | alpha | source
-  let stashTagFilter = "";          // current tag filter (single tag, "" = no filter)
-  let selectedStashIds = new Set(); // multi-select set of item IDs
-  let pendingClear = false;         // two-step "Clear all" confirm
-  let pendingRemovals = new Map();  // id -> { item, originalIndex, timer, toastEl }
-  let stashFocusIdx = -1;           // keyboard nav cursor (visible-row index)
-  let lastSelectedIdx = -1;         // for shift-click range select
-  let autoStashOnDone = false;      // "Summarize & stash" sets this; finalizeStream picks it up
-  let nextScopeOverride = null;     // one-shot scope override for the next runQuery call
-  // Scan modes config — the single source of truth for "what does each mode
-  // actually mean to the crawler." UI shows label/description/icon; the
-  // resolved scope/maxPages/maxDepth get sent to background.js per query.
-  // Add a new mode by adding an entry here (UI auto-adapts in template).
-  // Two clear modes. "This page" is the fast Ctrl+F replacement — single
-  // page, low latency. "Deep scan" is the conversational research mode —
-  // crawls related pages on the same site, then keeps the result in memory
-  // so follow-up questions stay fast.
+  const STASH_CAP = 200;            
+  const UNDO_MS = 6000;             
+  let stashSearch = "";             
+  let stashSort = "newest";         
+  let stashTagFilter = "";          
+  let selectedStashIds = new Set(); 
+  let pendingClear = false;         
+  let pendingRemovals = new Map();  
+  let stashFocusIdx = -1;           
+  let lastSelectedIdx = -1;         
+  let autoStashOnDone = false;      
+  let nextScopeOverride = null;     
   const SCAN_MODES = {
     page: {
       id: "page",
@@ -80,46 +66,37 @@
     }
   };
   const DEFAULT_SCAN_MODE = "page";
-  let scanMode = DEFAULT_SCAN_MODE;    // user-chosen mode key. Persisted in localStorage.
-  let relatedStashCache = [];       // computed by findRelevantStashItems on prompt input
-  let includeRelatedStash = false;  // user toggle for the related-stash pill
+  let scanMode = DEFAULT_SCAN_MODE;    
+  let relatedStashCache = [];       
+  let includeRelatedStash = false;  
   let relatedStashTimer = 0;
 
-  // conversation chatbox
   let conversationMessages = [];
   let conversationSources = [];
   let conversationModel = "";
   let conversationPageCount = 0;
   let conversationTurnIndex = 0;
 
-  // streaming reveal
   let pendingText = "", visibleText = "";
   let streamRenderTimer = 0;
   let quoteVerifications = [];
 
-  // Site scan context stays in memory so follow-ups can reuse it.
   let scanMemory = null;
   try { sessionStorage.removeItem("__squeebo_scan_memory_v1"); } catch (_) {}
 
-  // Pull verbatim ">"-prefixed lines out of `lastAnswer` and attribute each
-  // to the source it most likely came from. This is the same data the
-  // jump-to-source pills use, just folded into a memory record.
   function extractSnippetsBySource(answerMd, sources) {
     const byUrl = new Map();
     sources.forEach((s) => byUrl.set(s.url, []));
     if (!answerMd || !sources.length) return byUrl;
     const quotes = String(answerMd).match(/^>\s?(.+)$/gm) || [];
     if (!quotes.length) return byUrl;
-    // Best-effort attribution: longest matching source title or hostname wins.
     const cleaned = quotes.map((q) => q.replace(/^>\s?/, "").trim()).filter(Boolean);
     cleaned.forEach((q) => {
-      // Default to first source if we can't disambiguate
       let target = sources[0] && sources[0].url;
       let bestScore = 0;
       sources.forEach((s) => {
         const title = (s.title || "").toLowerCase();
         if (!title) return;
-        // Quote often contains/echoes title words — score by token overlap.
         const qTokens = q.toLowerCase().split(/\s+/);
         const tTokens = title.split(/\s+/);
         const overlap = qTokens.filter((t) => t.length > 3 && tTokens.includes(t)).length;
@@ -130,8 +107,6 @@
     });
     return byUrl;
   }
-  // Build a memory record from the last Deep Scan stream. Called at the
-  // end of onStreamDone() for site-scope queries only.
   function recordScanMemory({ query, sources, model, pageCount, answerMd }) {
     if (!Array.isArray(sources) || sources.length === 0) return;
     const snippetsByUrl = extractSnippetsBySource(answerMd, sources);
@@ -153,12 +128,6 @@
     return !!(scanMemory && scanMemory.pages && scanMemory.pages.length);
   }
 
-  // -----------------------------------------------------------------------
-  // Targeted follow-up fetch — when the user drills into a specific result
-  // from Deep Scan, fetch JUST that URL fresh so we have full ingredients /
-  // steps / specs instead of the truncated initial-crawl snippet.
-  // -----------------------------------------------------------------------
-  // Stop-words for title/query token comparison.
   const SQUEEBO_STOPWORDS = new Set([
     "the","a","an","of","to","for","in","on","at","is","are","was","were","be",
     "and","or","but","so","as","by","with","from","this","that","these","those",
@@ -174,15 +143,10 @@
       .split(/\s+/)
       .filter((t) => t.length > 2 && !SQUEEBO_STOPWORDS.has(t));
   }
-  // Heuristic: questions that ask for SPECIFIC details usually need a fresh
-  // fetch (the original snippet is a summary, not the full list).
   const SQUEEBO_DETAIL_RE = /\b(ingredients?|recipe|instructions?|directions?|steps?|method|how\s+to|how\s+do|how\s+much|how\s+many|how\s+long|what(?:'s|\s+is|\s+are)?\s+(?:in|the)|list|all\s+(?:of|the)|full|complete|every|each|specs?|specifications?|features?|price|cost|hours|address|contact|nutrition|calories|servings?|times?|details?|describe|explain|show\s+me|give\s+me)\b/i;
   function looksLikeDetailQuestion(q) {
     return SQUEEBO_DETAIL_RE.test(String(q || ""));
   }
-  // Score a text blob against scanMemory.pages by token overlap with each
-  // page's title (heavy) and URL slug (light). Returns the best match or
-  // null if nothing crosses a confidence threshold.
   function scoreTextAgainstScanPages(text, pages, threshold) {
     const queryTokens = new Set(squeeboTokens(text));
     if (!queryTokens.size) return null;
@@ -193,14 +157,12 @@
       if (!titleTokens.length) return;
       let hits = 0;
       titleTokens.forEach((t) => { if (queryTokens.has(t)) hits++; });
-      // URL slug bonus — lower weight than title
       try {
         const slug = new URL(p.url).pathname.toLowerCase();
         squeeboTokens(slug.replace(/[\/_-]/g, " ")).forEach((t) => {
           if (queryTokens.has(t) && !titleTokens.includes(t)) hits += 0.5;
         });
       } catch (_) {}
-      // Normalize by title length so longer titles don't dominate
       const normalized = hits / Math.max(2, titleTokens.length);
       if (normalized > bestScore && hits >= 1) {
         bestScore = normalized;
@@ -210,40 +172,29 @@
     if (!best || best.score < threshold) return null;
     return best;
   }
-  // Master detection: try the current follow-up question first; if no hit,
-  // walk back through recent follow-up turns (NOT the initial big-context
-  // message, which would falsely match every cached title). Most recent
-  // mention wins so "the X one" → "ingredients" carries the X reference.
   function detectTargetPageForFollowUp(currentQuery) {
     if (!hasScanMemory()) return null;
     const pages = scanMemory.pages;
-    // Pass 1: current question only
     const direct = scoreTextAgainstScanPages(currentQuery, pages, 0.4);
     if (direct) return { ...direct, reason: "current-query" };
-    // Pass 2: most recent follow-up turns. Skip index 0 (the giant initial
-    // context which contains every page's text).
     for (let i = conversationMessages.length - 1; i > 0; i--) {
       const m = conversationMessages[i];
       if (!m || !m.content) continue;
-      // Cap each turn's content to avoid scoring against very long answers
       const snippet = String(m.content).slice(0, 2000);
       const hit = scoreTextAgainstScanPages(snippet, pages, 0.4);
       if (hit) return { ...hit, reason: "context-turn-" + i + "-" + m.role };
     }
     return null;
   }
-  // Returns the cached fetched page text, if any. Per-session memory map.
   function getCachedFetchedPage(url) {
     if (!scanMemory || !scanMemory.fetchedPages) return null;
     return scanMemory.fetchedPages[url] || null;
   }
-  // Keep up to eight fetched pages in memory for the current conversation.
   const SQUEEBO_FETCHED_PAGES_CAP = 8;
   function setCachedFetchedPage(url, page) {
     if (!scanMemory) return;
     if (!scanMemory.fetchedPages) scanMemory.fetchedPages = {};
     scanMemory.fetchedPages[url] = { ...page, fetchedAt: Date.now() };
-    // Evict the oldest entries when over cap (keep most-recent N).
     const entries = Object.entries(scanMemory.fetchedPages);
     if (entries.length > SQUEEBO_FETCHED_PAGES_CAP) {
       entries.sort((a, b) => (b[1].fetchedAt || 0) - (a[1].fetchedAt || 0));
@@ -252,10 +203,7 @@
         .forEach(([k, v]) => { scanMemory.fetchedPages[k] = v; });
     }
   }
-  // Ask background.js to fetch and extract a specific URL. Returns the same
-  // shape background.js returns: { ok, page?, error?, elapsedMs?, fromCache? }
   async function fetchTargetPage(url) {
-    // Frontend cache first
     const cached = getCachedFetchedPage(url);
     if (cached && (Date.now() - cached.fetchedAt) < 30 * 60 * 1000) {
       dlog("Targeted fetch — content-side cache HIT:", url,
@@ -279,12 +227,8 @@
     }
   }
 
-  // highlight tracking
   let lastHighlights = [];
 
-  // ====================================================================
-  // MESSAGING + STORAGE LISTENERS + AUTO-HIGHLIGHT
-  // ====================================================================
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg) return;
     switch (msg.type) {
@@ -303,8 +247,6 @@
         if (ui && queryInFlight) quoteVerifications = msg.verifications || [];
         return;
       case "SQUEEBO_DEFAULT_MODE_CHANGED":
-        // Options page changed the default scan mode — adopt it and re-render.
-        // Legacy "quick" (Quick scan was removed) is migrated to "deep".
         {
           let nextMode = msg.mode === "quick" ? "deep" : msg.mode;
           if (nextMode && SCAN_MODES[nextMode]) {
@@ -333,7 +275,6 @@
       const incoming = changes.stash.newValue || [];
       const { items, changed } = migrateStashItems(incoming);
       stashCache = items;
-      // Drop pendingRemovals whose IDs no longer exist (e.g. user re-saved an item)
       for (const id of pendingRemovals.keys()) {
         if (!items.some((x) => x.id === id)) {
           const p = pendingRemovals.get(id);
@@ -344,15 +285,11 @@
       }
       if (ui) { renderStashBadge(); renderStash(); }
       if (changed) {
-        // Persist migrated shape so background + content stay in sync.
-        // Suppress the resulting onChanged echo by checking changed.
         chrome.storage.local.set({ stash: items }).catch(() => {});
       }
     }
   });
 
-  // Auto-highlight on script load if there's a pending highlight for this URL
-  // (set by the "Open source & jump" button on a stash item from another tab)
   checkPendingHighlights();
   async function checkPendingHighlights() {
     try {
@@ -366,7 +303,6 @@
         clearHighlights();
         let count = findAllPhrasesOnPage(matching.text);
         if (count === 0) {
-          // Fall back to multi-term flat highlighter for severely paraphrased text
           count = highlightTextOnPage([matching.text]);
           if (count > 0) {
             const noisy = lastHighlights.filter(isInsideNoiseArea);
@@ -396,18 +332,11 @@
     } catch (_) { return false; }
   }
 
-  // ====================================================================
-  // SNAPSHOT — read the page without activating site controls
-  // ====================================================================
-  // Noise selectors are applied to a cloned subtree before text extraction.
-  // The goal is to keep token usage tight for "This page" mode (it's pitched
-  // as a Ctrl+F replacement — must feel near-instant) without losing real
-  // article content.
   const NOISE_SELECTORS = [
     "script", "style", "noscript", "iframe", "svg", "canvas",
     "nav", "footer", "header[role='banner']", "aside",
-    "form",                              // sign-up / search / newsletter forms
-    "dialog", "[aria-modal='true']",     // cookie banners, paywalls, modals
+    "form",                              
+    "dialog", "[aria-modal='true']",     
     "[role='navigation']", "[role='banner']", "[role='complementary']",
     "[role='dialog']", "[role='alertdialog']",
     "[aria-hidden='true']",
@@ -462,11 +391,6 @@
     let text = (main.innerText || main.textContent || "")
       .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
 
-    // SHADOW DOM HARVEST — many modern sites (Twitter/X, the new Reddit,
-    // ChatGPT, Discord, anything built with web components) park content
-    // inside open shadow roots that the clone above can't reach. Walk the
-    // live DOM looking for open shadow roots, scrape their text, and append
-    // it. Skips Squeebo's own host so we don't echo our own UI.
     try {
       const shadowChunks = [];
       const all = document.body ? document.body.querySelectorAll("*") : [];
@@ -474,7 +398,6 @@
         if (el.id === "squeebo-host") continue;
         const root = el.shadowRoot;
         if (root && root.mode === "open") {
-          // Clone the shadow root content to scrub noise too
           const shadowClone = document.createElement("div");
           for (const child of root.childNodes) {
             shadowClone.appendChild(child.cloneNode(true));
@@ -486,7 +409,6 @@
         }
       }
       if (shadowChunks.length) {
-        // De-dupe — some sites repeat the same shadow content many times
         const seen = new Set();
         const uniq = shadowChunks.filter((s) => {
           const key = s.slice(0, 200);
@@ -497,10 +419,6 @@
       }
     } catch (_) {}
 
-    // STRUCTURED DATA — many sites (recipes, articles, products, events, FAQ
-    // pages) publish a clean machine-readable copy via JSON-LD. Pulling it
-    // gives Claude precise schema fields ("recipeIngredient", "datePublished",
-    // "offers.price", "faqMainEntity") instead of just paraphrased prose.
     try {
       const blocks = document.querySelectorAll('script[type="application/ld+json"]');
       const parsed = [];
@@ -509,7 +427,6 @@
         if (!raw || raw.length > 200000) return;
         try {
           const json = JSON.parse(raw);
-          // JSON-LD can be a single object or an array; normalize.
           const items = Array.isArray(json) ? json : [json];
           items.forEach((it) => {
             if (it && (it["@type"] || it["@graph"])) parsed.push(it);
@@ -520,7 +437,7 @@
         const schemaText = parsed
           .map((it) => JSON.stringify(it, null, 0))
           .join("\n\n")
-          .slice(0, 40000); // cap so it doesn't blow context budget
+          .slice(0, 40000); 
         text += "\n\n<structured-data>\n" + schemaText + "\n</structured-data>";
       }
     } catch (_) {}
@@ -544,15 +461,7 @@
     return { url: location.href, title: title.trim(), text, links: Array.from(links) };
   }
 
-  // ====================================================================
-  // FORMATTED SELECTION CAPTURE (right-click → Save to Squeebo)
-  // ====================================================================
   function captureFormattedSelection() {
-    // Selection may live in either:
-    //   (a) the page document — selected text on the underlying webpage, or
-    //   (b) Squeebo's shadow DOM — selected text inside the modal answer.
-    // window.getSelection() can't see (b), and shadow.getSelection() can't
-    // see (a). So check both and use whichever has a real, non-empty range.
     let sel = null;
     let range = null;
     let isShadowSelection = false;
@@ -580,11 +489,6 @@
     const text = sel.toString().replace(/[ \t]+/g, " ").trim();
     const formatted = htmlNodeToMarkdown(wrapper).trim();
 
-    // -----------------------------------------------------------------
-    // SOURCE METADATA — captured at save-time to make Jump-to-Source
-    // far more accurate. Only collected for page-DOM selections (not
-    // selections inside Squeebo's own shadow DOM).
-    // -----------------------------------------------------------------
     let sourceMeta = null;
     if (!isShadowSelection) {
       try {
@@ -594,10 +498,6 @@
     return { text, formatted, sourceMeta };
   }
 
-  // Walks up from the selection's common ancestor to build a richer record
-  // of where the snippet lives, so Jump-to-Source can locate it later even
-  // if the page text shifts a bit. All fields are best-effort — they may be
-  // null/missing on tricky pages; the jump cascade falls back gracefully.
   function captureSourceMetadata(range) {
     const startEl = (range.startContainer.nodeType === 3)
       ? range.startContainer.parentElement
@@ -612,7 +512,6 @@
       return { nearbyHeading: findNearbyHeading(startEl) };
     }
 
-    // Block type — climb to nearest meaningful container
     let blockEl = ancestor;
     while (blockEl && blockEl !== document.body) {
       const tag = blockEl.tagName;
@@ -635,14 +534,10 @@
       else if (t === "SECTION" || t === "ARTICLE" || t === "ASIDE" || t === "MAIN") blockType = "section";
     }
 
-    // Stable selector path — prefer ID, then unique class, then nth-of-type
     const domPath = buildStableSelector(blockEl || ancestor);
 
-    // Nearby heading — the closest preceding h1-h6 in document order
     const nearbyHeading = findNearbyHeading(blockEl || startEl);
 
-    // Text before / after — ~80 chars on each side of the selection within
-    // the surrounding text for fuzzy disambiguation.
     const ctx = captureBeforeAfter(range);
 
     return {
@@ -656,14 +551,12 @@
 
   function findNearbyHeading(el) {
     if (!el) return "";
-    // 1. Closest ancestor heading
     let cur = el;
     while (cur && cur !== document.body) {
       const tag = cur.tagName;
       if (tag && /^H[1-6]$/.test(tag)) return (cur.textContent || "").trim().slice(0, 200);
       cur = cur.parentElement;
     }
-    // 2. Previous heading in document order
     cur = el;
     while (cur) {
       let prev = cur.previousElementSibling;
@@ -671,7 +564,6 @@
         if (prev.tagName && /^H[1-6]$/.test(prev.tagName)) {
           return (prev.textContent || "").trim().slice(0, 200);
         }
-        // Look inside the previous sibling for a heading
         const innerHeading = prev.querySelector && prev.querySelector("h1, h2, h3, h4, h5, h6");
         if (innerHeading) return (innerHeading.textContent || "").trim().slice(0, 200);
         prev = prev.previousElementSibling;
@@ -685,16 +577,13 @@
     if (!el || el === document.body || el === document.documentElement) return "";
     const parts = [];
     let cur = el;
-    // Cap path length to avoid huge selectors that would just be brittle.
     while (cur && cur !== document.body && parts.length < 6) {
       const tag = (cur.tagName || "").toLowerCase();
       if (!tag) break;
-      // 1. Stable ID wins immediately.
       if (cur.id && /^[A-Za-z][\w-]*$/.test(cur.id)) {
         parts.unshift(`${tag}#${cur.id}`);
         return parts.join(" > ");
       }
-      // 2. Single distinctive class
       let classPart = "";
       if (cur.classList && cur.classList.length) {
         const stable = Array.from(cur.classList)
@@ -703,7 +592,6 @@
           .slice(0, 2);
         if (stable.length) classPart = "." + stable.join(".");
       }
-      // 3. nth-of-type for disambiguation
       let nthPart = "";
       if (cur.parentElement) {
         const siblings = Array.from(cur.parentElement.children).filter((s) => s.tagName === cur.tagName);
@@ -731,7 +619,6 @@
       if (endNode.nodeType === 3) {
         after = endNode.nodeValue.slice(range.endOffset);
       }
-      // Walk siblings if we don't have enough context
       if (before.length < CTX_CHARS) {
         const startEl = startNode.nodeType === 3 ? startNode.parentElement : startNode;
         if (startEl) {
@@ -757,16 +644,11 @@
       for (const child of node.childNodes) {
         if (child.nodeType === 3) { out += child.nodeValue.replace(/\s+/g, " "); continue; }
         if (child.nodeType !== 1) continue;
-        // Squeebo's quote-jump pill carries the verbatim source quote in
-        // data-quote. Convert it back to a standard `> ` blockquote so the
-        // saved snippet keeps the source attribution without the UI text
-        // ("📖 jump to source →") leaking in.
         if (child.classList && child.classList.contains("quote-jump")) {
           const q = (child.getAttribute("data-quote") || "").trim();
           if (q) out += "\n\n> " + q + "\n\n";
           continue;
         }
-        // Skip any other Squeebo UI controls outright.
         if (child.classList && (
           child.classList.contains("hl-clear") ||
           child.classList.contains("recent-chip") ||
@@ -812,13 +694,8 @@
     return out.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").split("\n").map((l) => l.replace(/\s+$/, "")).join("\n");
   }
 
-  // ====================================================================
-  // OVERLAY LIFECYCLE
-  // ====================================================================
   function toggle() {
     if (!host) mount();
-    // Toolbar icon click goes straight to expanded (chatbox + autofocus)
-    // — no more "mini middle" stop. Click again to dismiss.
     if (state === "hidden") setState("expanded");
     else setState("hidden");
   }
@@ -841,18 +718,10 @@
     setupThemeSync();
   }
 
-  // ────────────────────────────────────────────────────────────────────
-  // THEME SYSTEM (light / dark / system)
-  // Persistence: chrome.storage.local "theme" — values "light" | "dark" | "system"
-  // Default: "system" (follows OS prefers-color-scheme)
-  // Applied via [data-theme="dark"|"light"] on the .root element. The dark
-  // CSS overrides live at the bottom of the style template.
-  // ────────────────────────────────────────────────────────────────────
   let darkMediaQuery = null;
   function resolveEffectiveTheme(preference) {
     if (preference === "dark") return "dark";
     if (preference === "light") return "light";
-    // "system" or undefined
     try {
       return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     } catch (_) { return "light"; }
@@ -861,10 +730,6 @@
     if (!shadow) return;
     const root = shadow.querySelector(".root");
     if (root) root.setAttribute("data-theme", effective);
-    // Swap every toggle icon (chatbox / modal / stash / flashcard) so they
-    // all stay in sync regardless of which surface the user clicked.
-    //   • currently light  → show 🌙 (click → go dark)
-    //   • currently dark   → show ☀️ (click → go light)
     const nextIcon = effective === "dark" ? "☀️" : "🌙";
     const nextTitle = effective === "dark" ? "Switch to light mode" : "Switch to dark mode";
     shadow.querySelectorAll(".theme-toggle .icon").forEach((el) => {
@@ -875,18 +740,15 @@
     });
   }
   function setupThemeSync() {
-    // 1. Initial load — read saved preference, fall back to system
     chrome.storage.local.get("theme", (s) => {
       const pref = s.theme || "system";
       applyTheme(resolveEffectiveTheme(pref));
     });
-    // 2. React to options-page changes via storage events
     chrome.storage.onChanged.addListener((changes) => {
       if (!changes.theme) return;
       const pref = changes.theme.newValue || "system";
       applyTheme(resolveEffectiveTheme(pref));
     });
-    // 3. React to OS-level theme changes — only when user is on "system"
     try {
       darkMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
       darkMediaQuery.addEventListener("change", () => {
@@ -899,10 +761,6 @@
     } catch (_) {}
   }
 
-  // Smooth-close helpers — add the `.closing` class to trigger CSS exit
-  // animation, wait for it to finish, then commit the state change. Used by
-  // the card × button and the mini-handle × button. Keep duration in sync
-  // with the pop-out keyframes (~260ms).
   function closeCardWithAnimation(targetState) {
     if (!ui || !ui.card || state !== "expanded") { setState(targetState); return; }
     ui.card.classList.add("closing");
@@ -928,11 +786,8 @@
     if (ui.root) ui.root.setAttribute("data-state", next);
     if (next === "hidden") { host.style.display = "none"; stopScanFx(); return; }
     host.style.display = "";
-    // Fresh-open spring: only when transitioning from fully hidden. The
-    // class triggers a one-shot mascot bounce + adds extra punch to the card.
     if (prev === "hidden" && ui.cornerEl) {
       ui.cornerEl.classList.remove("fresh-open");
-      // Force reflow so the animation can replay if class was already there
       void ui.cornerEl.offsetWidth;
       ui.cornerEl.classList.add("fresh-open");
       setTimeout(() => ui.cornerEl && ui.cornerEl.classList.remove("fresh-open"), 600);
@@ -946,9 +801,6 @@
     if ((next === "scanning" || next === "results") && stashOpen) toggleStash(false);
   }
 
-  // ====================================================================
-  // MARKDOWN RENDERER (escape inside inlineMd, not upfront)
-  // ====================================================================
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, (c) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -962,28 +814,13 @@
     s = s.replace(/`([^`\n]+?)`/g, "<code>$1</code>");
     return s;
   }
-  // Recipe / how-to pages often render their steps as a "Steps:" (or
-  // "Instructions:", "Directions:", "Method:") label followed by separate <p>
-  // elements per step, with no <ol>/<li> markup. htmlNodeToMarkdown turns
-  // those into plain paragraphs, which renders as a wall of text in the
-  // stash flashcard. This helper detects that pattern and rewrites the
-  // following paragraphs as a numbered markdown list so renderMarkdown
-  // displays them the same way the LLM-produced answer does.
-  //
-  // - Idempotent: paragraphs that already start with `1. `, `- `, `> `, `#`
-  //   etc. are passed through unchanged.
-  // - Bounded: caps auto-numbering at 30 items as a safety net so we never
-  //   transform a long article body that happened to follow the word
-  //   "Method:".
-  // - Conservative: any other "Word:" header line (e.g. "Notes:", "Tips:")
-  //   exits step-mode so we don't number unrelated content.
   function autoNumberRecipeSteps(md) {
     if (!md) return md;
     const stepLabelRe = /^\s*(\*\*\s*)?(steps?|instructions?|directions?|method|procedure)\s*:\s*(\s*\*\*)?\s*$/i;
     const otherLabelRe = /^\s*(\*\*[^*\n]+:\s*\*\*|[A-Z][\w \-]{0,30}:)\s*$/;
     const structuredRe = /^\s*(\d+\.\s|[-*]\s|>\s|#{1,6}\s|```)/;
     const blocks = String(md).split(/\n\s*\n/);
-    const segments = []; // { kind: "step" | "other", text }
+    const segments = []; 
     let inSteps = false;
     let stepNum = 0;
     for (const raw of blocks) {
@@ -1014,8 +851,6 @@
         segments.push({ kind: "other", text: raw });
       }
     }
-    // Join: consecutive step segments use a single newline so renderMarkdown
-    // groups them into one <ol>; everything else uses a blank-line separator.
     let out = "";
     for (let i = 0; i < segments.length; i++) {
       if (i > 0) {
@@ -1034,10 +869,6 @@
     const lines = String(text).split("\n");
     const out = [];
     let listType = null, inQuote = false, para = [], quoteBuffer = [];
-    // Running count of <li> items emitted into the *current logical* ordered
-    // list. Stays alive across blockquote interruptions so the next reopened
-    // <ol> can use start="N+1" and keep numbering continuous. Reset only on a
-    // real break: a paragraph, a heading, or switching to a bulleted list.
     let olCounter = 0;
     const flushPara = () => {
       if (para.length) {
@@ -1051,7 +882,6 @@
       if (!inQuote) return;
       if (jumpQuotes) {
         const fullText = quoteBuffer.join(" ").replace(/\s+/g, " ").trim();
-        // Keep the quoted text available to the source-jump handler.
         out.push(
           `<button class="quote-jump" type="button" data-quote="${escapeHtml(fullText)}" ` +
           `title="Click to find this passage on the page">` +
@@ -1088,8 +918,6 @@
         flushPara(); closeQuote();
         if (listType !== "ol") {
           closeList();
-          // If olCounter > 0 we're resuming a logical OL that was interrupted
-          // by a blockquote — keep the visible numbering going.
           out.push(olCounter > 0 ? `<ol start="${olCounter + 1}">` : "<ol>");
           listType = "ol";
         }
@@ -1110,10 +938,6 @@
     return out.join("");
   }
 
-  // ====================================================================
-  // SVG MASCOT + SCAN
-  // ====================================================================
-  // Legacy mascot used by the in-page overlay.
   const SQUEEBO_SVG = `
     <svg viewBox="0 0 128 128" class="squid" xmlns="http://www.w3.org/2000/svg">
       <path d="M 64 14
@@ -1148,9 +972,6 @@
     </svg>
   `;
 
-  // ====================================================================
-  // TEMPLATE (CSS + HTML)
-  // ====================================================================
   const TEMPLATE = `
     <style>
       :host, * { box-sizing: border-box; }
@@ -1170,7 +991,6 @@
       }
       .corner > * { pointer-events: auto; }
 
-      /* The toolbar icon is the visible mascot. */
       .corner .mascot { display: none !important; }
       .mascot {
         width: 88px; height: 88px; cursor: grab;
@@ -1204,7 +1024,6 @@
       .root[data-state="mini"] .mascot { animation: bob 4s ease-in-out infinite; }
       @keyframes bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
 
-      /* Fresh-open spring — runs once when going from fully hidden to visible */
       .corner.fresh-open .mascot {
         animation: mascot-pop 0.5s cubic-bezier(.16,1.04,.36,1) both;
         will-change: transform, opacity;
@@ -1216,10 +1035,6 @@
         100% { transform: scale(1) rotate(0); opacity: 1; }
       }
 
-      /* PROMPT CARD */
-      /* Solid white surface — readable on any backdrop (light OR dark
-         pages). Drop shadow + soft border give it elevation without leaning
-         on translucency. Faster to paint too (no backdrop-filter cost). */
       .card {
         background: #f6f1e9;
         border: 1px solid rgba(0, 0, 0, 0.08);
@@ -1234,10 +1049,6 @@
         position: relative;
         will-change: transform, opacity, filter;
       }
-      /* Glass crystallize: card materializes from a chaotic blurred state,
-         lifts past its resting position with a tiny overshoot, then settles
-         into crystal-clear focus. Three-phase keyframe = much more cinematic
-         than a single ease curve, no bouncy spring required. */
       @keyframes pop {
         0% {
           transform: translateY(64px) scale(1.10);
@@ -1260,9 +1071,6 @@
           filter: blur(0);
         }
       }
-      /* Radial light flash that rides on top of the card during entrance and
-         fades — like a camera flash hitting glass. Purely decorative; non-
-         interactive (pointer-events: none) so it never blocks clicks. */
       .card::after {
         content: "";
         position: absolute; inset: 0;
@@ -1283,9 +1091,6 @@
         25%  { opacity: 1; }
         100% { opacity: 0; }
       }
-      /* Exit animation — card "lifts away" rather than disappearing. Triggered
-         via JS by adding .closing class before state change. !important on
-         display overrides the data-state hide rule for the brief animation. */
       .card.closing {
         display: flex !important;
         animation: pop-out 0.26s cubic-bezier(.4, 0, 0.7, 1) forwards !important;
@@ -1327,13 +1132,11 @@
       }
       .card-head .x:active { transform: translateY(-50%) scale(0.92); }
       .card-head .theme-toggle:active { transform: translateY(-50%) scale(0.92); }
-      /* Tiny rotation on icon swap so the change feels intentional */
       .card-head .theme-toggle .icon {
         display: inline-block;
         transition: transform 0.3s ease;
       }
       .card-head .theme-toggle:active .icon { transform: rotate(45deg); }
-      /* Dark-mode hover state for the toggle */
       .root[data-theme="dark"] .card-head .x,
       .root[data-theme="dark"] .card-head .theme-toggle {
         background: rgba(255, 255, 255, 0.08) !important;
@@ -1345,8 +1148,6 @@
         background: rgba(255, 255, 255, 0.15) !important;
         color: #f6f1e9 !important;
       }
-      /* Make the card-head act as a drag handle for the whole chatbox.
-         The × inside opts out via stopPropagation in JS. */
       .card-head { cursor: grab; user-select: none; -webkit-user-select: none; }
       .card-head.dragging { cursor: grabbing; }
       textarea {
@@ -1364,10 +1165,6 @@
           box-shadow 0.32s cubic-bezier(.22, 1, .36, 1);
       }
       textarea:hover { background: rgba(255, 255, 255, 0.88); border-color: rgba(0, 0, 0, 0.12); }
-      /* Buttery focus state — animated glow ring + tighter background.
-         The focus ring smoothly expands from 0 → 5px around the textarea,
-         tinted with the slate brand color at low opacity so it feels like
-         the input is "lit up" rather than outlined. */
       textarea:focus {
         background: rgba(255, 255, 255, 0.96);
         border-color: rgba(153, 61, 60, 0.45);
@@ -1383,7 +1180,6 @@
       textarea:focus::placeholder { opacity: 0.55; }
       .controls { display: flex; align-items: center; justify-content: stretch; }
 
-      /* SCOPE TOGGLE — page vs whole-site segmented pill */
       .scope-row { display: flex; justify-content: center; }
       .scope-toggle {
         display: inline-flex;
@@ -1409,12 +1205,10 @@
                     inset 0 1px 0 rgba(255, 255, 255, 0.5);
       }
       .scope-opt .opt-icon { margin-right: 5px; font-size: 13px; }
-      /* One-line hint under the toggle. Reads the active mode's description
-         from SCAN_MODES so users see what each mode does without a tooltip. */
       .scope-hint {
         text-align: center;
         font-size: 11px;
-        color: #4A4A4F;          /* matches dark mode's near-white parity */
+        color: #4A4A4F;          
         font-weight: 500;
         margin-top: -2px;
         min-height: 14px;
@@ -1444,9 +1238,6 @@
         font-size: 11px; color: #536176; gap: 6px;
       }
 
-      /* MINI HANDLE — collapsed-but-visible state of the chatbox.
-         Anchored at top-center (24px from the top edge) so it lives in the
-         browser-chrome zone, out of reading flow but always in peripheral view. */
       .mini-handle {
         position: fixed; left: 50%; top: 24px; bottom: auto;
         transform: translateX(-50%);
@@ -1506,16 +1297,11 @@
         0%,100% { box-shadow: 0 0 0 0 rgba(153, 61, 60, 0.4); }
         50%     { box-shadow: 0 0 0 8px rgba(153, 61, 60, 0); }
       }
-      /* Compose the centering translate INTO the keyframe so the drop-down
-         lands at the top-centered resting position. */
       @keyframes handle-pop {
         0%   { transform: translateX(-50%) translateY(-40px) scale(0.86); opacity: 0; filter: blur(3px); }
         100% { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; filter: blur(0); }
       }
 
-      /* PDF drop zone — hidden by default so the card stays uncluttered.
-         Shown only when (a) the user is actively dragging files over the page
-         or (b) at least one PDF is already attached. */
       .drop {
         display: none;
         border: 1.5px dashed rgba(0, 0, 0, 0.08); border-radius: 10px;
@@ -1540,7 +1326,6 @@
       }
       .doc-chip .rm:hover { color: #A04438; }
 
-      /* Quick-actions row in the corner card */
       .quick-actions {
         display: flex; gap: 6px; flex-wrap: wrap;
       }
@@ -1555,7 +1340,6 @@
       .quick-summarize:active { transform: scale(0.98); }
       .quick-summarize:disabled { opacity: 0.5; cursor: wait; }
 
-      /* "+ include related stash" pill */
       .related-stash[hidden] { display: none; }
       .related-stash-pill {
         width: 100%; background: transparent;
@@ -1574,7 +1358,6 @@
       .related-stash-pill.on { background: rgba(153, 61, 60, 0.10); border-style: solid; border-color: var(--focus); }
       .related-stash-pill.on .rs-toggle { background: #172b48; color: white; }
 
-      /* Resurface — "From your stash" mini-card */
       .resurface[hidden] { display: none; }
       .resurface { display: flex; flex-direction: column; gap: 4px; }
       .resurface-head {
@@ -1649,7 +1432,6 @@
       .stash-btn.active { background: #172b48; color: white; border-color: var(--focus); }
       .stash-btn.active .count { background: white; color: var(--heading); }
 
-      /* STASH SIDEBAR (left, full-height) */
       .stash-sidebar {
         position: fixed; left: 0; top: 0; bottom: 0;
         width: min(420px, 92vw);
@@ -1664,7 +1446,6 @@
       }
       .stash-sidebar.show { transform: translateX(0); pointer-events: auto; }
 
-      /* EDGE TAB — persistent left-edge handle to re-open the stash quickly */
       .stash-edge-tab {
         position: fixed; left: 0; top: 50%;
         transform: translateY(-50%);
@@ -1686,14 +1467,11 @@
                     opacity 0.22s ease;
       }
       .stash-edge-tab::before {
-        /* subtle vertical "grip" line — gives it a drawer-handle feel */
         content: ""; position: absolute; right: 4px; top: 50%;
         width: 2px; height: 20px; transform: translateY(-50%);
         background: rgba(255,255,255,0.35);
         border-radius: 2px;
       }
-      /* Stays put on hover — no lateral motion so the cursor isn't fighting
-         a moving target. Hover feedback is purely the glow + scale shift. */
       .stash-edge-tab:hover {
         transform: translateY(-50%);
         box-shadow: 6px 6px 24px rgba(153, 61, 60, 0.28),
@@ -1720,7 +1498,6 @@
         transform: translateY(-50%) translateX(-110%);
         opacity: 0; pointer-events: none;
       }
-      /* gentle pulse when a new item just landed */
       .stash-edge-tab.bump {
         animation: edgeBump 0.6s cubic-bezier(.34,1.56,.64,1);
       }
@@ -1756,7 +1533,6 @@
       .ss-head .head-btn:hover { background: #eee5d9; color: var(--heading); border-color: rgba(0, 0, 0, 0.08); }
       .ss-head .x { font-size: 22px; }
 
-      /* Search + sort row */
       .ss-search-row {
         padding: 10px 18px; border-bottom: 1px solid rgba(0, 0, 0, 0.05);
         display: flex; gap: 6px; align-items: center;
@@ -1777,7 +1553,6 @@
       }
       .ss-sort:focus { border-color: var(--focus); box-shadow: 0 0 0 3px #eee5d9; }
 
-      /* Tag filter row (only shown when tags exist) */
       .ss-tagfilter {
         display: none; padding: 8px 18px; border-bottom: 1px solid rgba(0, 0, 0, 0.05);
         gap: 4px; flex-wrap: wrap; align-items: center; max-height: 86px;
@@ -1797,7 +1572,6 @@
       .ss-tag-pill.active { background: #172b48; color: white; border-color: var(--focus); }
       .ss-tag-pill .ct { opacity: 0.7; margin-left: 3px; font-size: 10px; }
 
-      /* Action bar */
       .ss-actions {
         padding: 10px 18px; border-bottom: 1px solid rgba(0, 0, 0, 0.05);
         display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
@@ -1970,7 +1744,6 @@
         margin: 0 1px;
       }
 
-      /* Export dropdown menu */
       .ss-export-menu {
         position: absolute; top: 50px; right: 14px;
         background: white; border: 1px solid rgba(0, 0, 0, 0.08);
@@ -1988,7 +1761,6 @@
       .ss-export-menu button:hover { background: #eee5d9; }
       .ss-export-menu .sep { height: 1px; background: rgba(0, 0, 0, 0.05); margin: 4px 0; }
 
-      /* Undo toast (per item) */
       .ss-undo-toast {
         position: fixed; left: 24px; bottom: 24px; z-index: 2147483647;
         background: #172b48; color: white;
@@ -2010,9 +1782,7 @@
       }
       .ss-undo-toast .undo:hover { background: #172b48; color: white; border-color: var(--focus); }
 
-      /* TOAST (lives outside shadow but styles same) */
 
-      /* CLEAR HIGHLIGHTS PILL */
       .hl-clear {
         position: fixed; right: 24px; top: 24px;
         background: #eee5d9; color: #764141;
@@ -2034,7 +1804,6 @@
         font-size: 12px; line-height: 1;
       }
 
-      /* STASH FLASHCARD */
       .flashcard-backdrop {
         position: fixed; inset: 0;
         background: rgba(0, 0, 0, 0.20);
@@ -2170,7 +1939,6 @@
       .fc-actions .fc-rm { background: #FBE9E5; color: #A04438; border-color: #E8C4BD; }
       .fc-actions .fc-rm:hover { background: #F5DAD4; }
 
-      /* OUTPUT MODAL */
       .backdrop {
         position: fixed; inset: 0;
         background: rgba(0, 0, 0, 0.20);
@@ -2246,9 +2014,6 @@
         border-bottom: 1px solid rgba(0, 0, 0, 0.05); display: none;
       }
       .modal-question.show { display: block; }
-      /* Answer body — typography tuned for read-comfort. Larger line-height,
-         more vertical breathing between blocks, clearer heading hierarchy,
-         tighter measure on lists, monospace for code that doesn't feel jarring. */
       .modal-body {
         padding: 20px 24px; overflow-y: auto; flex: 1;
         line-height: 1.7; font-size: 15px;
@@ -2302,8 +2067,6 @@
         border-radius: 12px;
         margin: 16px 22px;
       }
-      /* Structured error card — replaces the bare error text. Builds a
-         friendly centered card: icon + title + message + action buttons. */
       .error-card {
         display: flex; flex-direction: column;
         align-items: center; text-align: center;
@@ -2360,7 +2123,6 @@
         line-height: 1.4; display: none;
       }
       .error-card .debug-detail.show { display: block; }
-      /* Dark-mode error card */
       .root[data-theme="dark"] .error-card .title { color: #f6f1e9 !important; }
       .root[data-theme="dark"] .error-card .message { color: #D0D1D5 !important; }
       .root[data-theme="dark"] .error-card .err-btn {
@@ -2387,8 +2149,6 @@
       }
       .modal-body.empty { display: none; }
 
-      /* JUMP-TO-SOURCE PILL — compact button form. The verbatim text is no
-         longer shown; the pill is just a single "Jump to source" action. */
       .modal-body .quote-jump {
         display: inline-flex; align-items: center; gap: 6px;
         background: #eee5d9; color: #764141;
@@ -2410,8 +2170,6 @@
       .modal-body .quote-jump .qj-jump {
         flex-shrink: 0; letter-spacing: 0.01em;
       }
-      /* Pills whose verbatim text didn't validate against the source page —
-         likely a paraphrase. Dim them so users know jump-to-source may miss. */
       .modal-body .quote-jump.unverified {
         background: #eee5d9; color: #536176;
         border-color: rgba(0, 0, 0, 0.08);
@@ -2438,9 +2196,6 @@
       }
       .modal-thinking-text { display: block; margin-top: 8px; font-size: 13px; }
       .modal-thinking-url { display: block; margin-top: 4px; font-size: 11px; color: var(--heading); word-break: break-all; opacity: 0.7; font-style: normal; }
-      /* Thin progress bar shown only during whole-site crawls. Width animates
-         smoothly as pages get pulled in, giving a visual signal of progress
-         that reads faster than the text counter. */
       .crawl-progress {
         display: none;
         width: 70%; max-width: 320px;
@@ -2458,7 +2213,6 @@
       .root[data-state="scanning"] .modal-thinking { display: block; }
       .root[data-state="results"]  .modal-thinking { display: none; }
 
-      /* FOLLOW-UP CHATBOX */
       .followup {
         display: none; gap: 6px; padding: 10px 18px;
         border-top: 1px solid rgba(0, 0, 0, 0.05);
@@ -2497,8 +2251,6 @@
       }
       .ghost:hover { background: rgba(0, 0, 0, 0.08); }
       .ghost:disabled { opacity: 0.4; cursor: not-allowed; }
-      /* Primary CTA — used on the "Add to list" save button so it stands out
-         in the modal action bar as the main next step. */
       .save-primary {
         background: #172b48; color: #f6f1e9; border: 1px solid var(--focus);
         font: inherit; font-size: 12px; font-weight: 600;
@@ -2508,22 +2260,9 @@
       .save-primary:hover { background: #172b48; border-color: var(--focus); }
       .save-primary:disabled { opacity: 0.4; cursor: not-allowed; }
 
-      /* ════════════════════════════════════════════════════════════════
-         DARK MODE
-         Applied via [data-theme="dark"] on the .root element (set from JS
-         based on chrome.storage.local "theme" — "light" / "dark" / "system",
-         where "system" reads the OS prefers-color-scheme).
-         Strategy: scoped overrides for major surfaces (cards, modal, stash
-         sidebar, inputs, buttons, hover states) — brand accent stays
-         consistent across themes for recognizability. We override the
-         specific elements that need dark backgrounds rather than refactoring
-         every line of light-mode CSS into variables, which keeps the diff
-         small and means nothing breaks when the user is in light mode.
-         ════════════════════════════════════════════════════════════════ */
       .root[data-theme="dark"] {
         color: #f6f1e9;
       }
-      /* Card / chatbox surfaces */
       .root[data-theme="dark"] .card,
       .root[data-theme="dark"] .modal,
       .root[data-theme="dark"] .flashcard,
@@ -2537,7 +2276,6 @@
         border-color: rgba(255, 255, 255, 0.12) !important;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
       }
-      /* Sub-surfaces inside cards */
       .root[data-theme="dark"] .modal-body,
       .root[data-theme="dark"] .scope-toggle,
       .root[data-theme="dark"] .modal-thinking,
@@ -2547,7 +2285,6 @@
         color: #f6f1e9 !important;
         border-color: rgba(255, 255, 255, 0.10) !important;
       }
-      /* All text inputs / textareas */
       .root[data-theme="dark"] input,
       .root[data-theme="dark"] textarea,
       .root[data-theme="dark"] select,
@@ -2567,10 +2304,6 @@
         border-color: var(--focus) !important;
         box-shadow: 0 0 0 4px rgba(153, 61, 60, 0.18) !important;
       }
-      /* Muted/faint text — split into two tiers for dark mode readability.
-         The scan-mode hint sits right under the chatbox toggle, is only
-         11px tall, and gets read often. Pushed it to near-white with a
-         touch of font weight so the small text reads clearly. */
       .root[data-theme="dark"] .scope-hint,
       .root[data-theme="dark"] .scanModeHint {
         color: #ECEDF0 !important;
@@ -2578,7 +2311,7 @@
       }
       .root[data-theme="dark"] .hint,
       .root[data-theme="dark"] .sub {
-        color: #DCDDE0 !important;          /* high-readability muted */
+        color: #DCDDE0 !important;          
       }
       .root[data-theme="dark"] .footer,
       .root[data-theme="dark"] .ss-empty,
@@ -2587,16 +2320,14 @@
       .root[data-theme="dark"] .mode-card .mode-meta,
       .root[data-theme="dark"] .modal-thinking-url,
       .root[data-theme="dark"] .ss-row-url {
-        color: #cbc4bc !important;          /* tertiary / metadata */
+        color: #cbc4bc !important;          
       }
-      /* Strong text inside cards */
       .root[data-theme="dark"] .ss-row-label,
       .root[data-theme="dark"] .ss-row-text,
       .root[data-theme="dark"] .modal-question,
       .root[data-theme="dark"] .modal-body {
         color: #f6f1e9 !important;
       }
-      /* Scope toggle pills (page / deep) */
       .root[data-theme="dark"] .scope-opt {
         color: #cbc4bc !important;
       }
@@ -2605,7 +2336,6 @@
         background: rgba(153, 61, 60, 0.15) !important;
         color: var(--heading) !important;
       }
-      /* Dividers / list separators */
       .root[data-theme="dark"] .ss-list-row + .ss-list-row,
       .root[data-theme="dark"] .modal-head,
       .root[data-theme="dark"] .card-head,
@@ -2614,19 +2344,15 @@
       .root[data-theme="dark"] .modal-foot {
         border-color: rgba(255, 255, 255, 0.10) !important;
       }
-      /* Selected list item */
       .root[data-theme="dark"] .ss-list-row.selected {
         background: rgba(153, 61, 60, 0.15) !important;
       }
-      /* Backdrop dim */
       .root[data-theme="dark"] .backdrop {
         background: rgba(0, 0, 0, 0.55) !important;
       }
-      /* Error states — keep readable on dark */
       .root[data-theme="dark"] .modal-body.error {
         color: #FF9A9A !important;
       }
-      /* Quote-jump pills in answer modal */
       .root[data-theme="dark"] .quote-jump {
         background: rgba(153, 61, 60, 0.18) !important;
         color: #f4c8bf !important;
@@ -2635,11 +2361,9 @@
       .root[data-theme="dark"] .quote-jump:hover {
         background: rgba(153, 61, 60, 0.28) !important;
       }
-      /* Crawl progress track */
       .root[data-theme="dark"] .crawl-progress {
         background: rgba(255, 255, 255, 0.08) !important;
       }
-      /* Resurface card — onboarding-ish "pinned" cards */
       .root[data-theme="dark"] .resurface-card {
         background: var(--surface) !important;
       }
@@ -2649,22 +2373,12 @@
       .root[data-theme="dark"] :is(.resurface-head, .resurface-reroll, .rc-text, .rc-when) {
         color: var(--ink-muted);
       }
-      /* hl-clear (clear highlights pill) sits outside the card */
       .root[data-theme="dark"] .hl-clear {
         background: #22344d !important;
         color: #f6f1e9 !important;
         border-color: rgba(255, 255, 255, 0.15) !important;
       }
 
-      /* ════════════════════════════════════════════════════════════════
-         DARK MODE — STASH SIDEBAR + FLASHCARD
-         The stash list and snippet flashcard had a bunch of hardcoded
-         color: #172b48 on inner text elements that the first dark-mode
-         pass missed (wrong class name + many inner elements). This block
-         catches everything: list items, labels, snippet text, tag pills,
-         meta rows, inputs, search box, sort dropdown, flashcard, etc.
-         ════════════════════════════════════════════════════════════════ */
-      /* Stash snippet rows (the cards in the sidebar) */
       .root[data-theme="dark"] .ss-item {
         background: #22344d !important;
         color: #f6f1e9 !important;
@@ -2679,7 +2393,6 @@
         border-color: var(--focus) !important;
         box-shadow: 0 0 0 1px var(--focus) inset !important;
       }
-      /* Snippet title (bold heading on each card) */
       .root[data-theme="dark"] .ss-label {
         color: #f6f1e9 !important;
       }
@@ -2695,7 +2408,6 @@
         color: #f6f1e9 !important;
         box-shadow: 0 0 0 3px rgba(153, 61, 60, 0.15) !important;
       }
-      /* Snippet body text — was the main "black on black" complaint */
       .root[data-theme="dark"] .ss-text {
         color: #f0e9e0 !important;
       }
@@ -2704,14 +2416,12 @@
         background: #4a2b37 !important;
         color: #FFE066 !important;
       }
-      /* Meta row (date, url, favicon) */
       .root[data-theme="dark"] .ss-meta {
         color: #cbc4bc !important;
       }
       .root[data-theme="dark"] .ss-meta .favicon {
         background: rgba(255, 255, 255, 0.08) !important;
       }
-      /* Pin button */
       .root[data-theme="dark"] .ss-pin {
         color: #b7bdc8 !important;
       }
@@ -2719,9 +2429,7 @@
         background: rgba(255, 255, 255, 0.08) !important;
         color: var(--heading) !important;
       }
-      /* Stash title header */
       .root[data-theme="dark"] .ss-title { color: #f6f1e9 !important; }
-      /* Header action buttons */
       .root[data-theme="dark"] .ss-head .head-btn {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #cbc4bc !important;
@@ -2731,7 +2439,6 @@
         background: rgba(153, 61, 60, 0.12) !important;
         color: var(--heading) !important;
       }
-      /* Search input */
       .root[data-theme="dark"] .ss-search,
       .root[data-theme="dark"] .ss-sort {
         background: #15243a !important;
@@ -2744,7 +2451,6 @@
         border-color: var(--focus) !important;
         box-shadow: 0 0 0 3px rgba(153, 61, 60, 0.18) !important;
       }
-      /* Empty state */
       .root[data-theme="dark"] .ss-empty,
       .root[data-theme="dark"] .ss-empty-search {
         color: #cbc4bc !important;
@@ -2753,7 +2459,6 @@
       .root[data-theme="dark"] .ss-empty-search b {
         color: #f6f1e9 !important;
       }
-      /* Tag pills inside snippets */
       .root[data-theme="dark"] .ss-tag {
         background: rgba(245, 200, 100, 0.15) !important;
         color: #FFE066 !important;
@@ -2774,7 +2479,6 @@
         background: #15243a !important;
         color: #f6f1e9 !important;
       }
-      /* Tag-filter row above the list */
       .root[data-theme="dark"] .ss-tagfilter .label { color: #cbc4bc !important; }
       .root[data-theme="dark"] .ss-tag-pill {
         background: rgba(255, 255, 255, 0.06) !important;
@@ -2784,7 +2488,6 @@
       .root[data-theme="dark"] .ss-tag-pill:hover {
         background: rgba(255, 255, 255, 0.10) !important;
       }
-      /* Clear-list button */
       .root[data-theme="dark"] .ss-clear {
         background: rgba(255, 100, 100, 0.10) !important;
         color: #FF9A9A !important;
@@ -2794,7 +2497,6 @@
         background: rgba(255, 100, 100, 0.18) !important;
       }
 
-      /* Flashcard (popup snippet detail view) */
       .root[data-theme="dark"] .flashcard {
         background: #22344d !important;
         color: #f6f1e9 !important;
@@ -2838,9 +2540,6 @@
         background: rgba(255, 255, 255, 0.12) !important;
         color: var(--heading) !important;
       }
-      /* Flashcard action row buttons — were pale cream/grey/pink that
-         vanished against the dark flashcard surface. Tinted backgrounds
-         with bright text so each button is clearly identifiable. */
       .root[data-theme="dark"] .fc-actions .fc-edit {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #efaaa1 !important;
@@ -2859,7 +2558,6 @@
         background: rgba(245, 200, 100, 0.28) !important;
         color: #f6f1e9 !important;
       }
-      /* .fc-use already uses the brand accent — leave it alone in dark mode */
       .root[data-theme="dark"] .fc-actions .fc-rm {
         background: rgba(255, 100, 100, 0.14) !important;
         color: #FF9A9A !important;
@@ -2870,7 +2568,6 @@
         color: #f6f1e9 !important;
       }
 
-      /* Generic drag handle visible during empty input rows */
       .root[data-theme="dark"] .drop {
         background: rgba(255, 255, 255, 0.04) !important;
         color: #cbc4bc !important;
@@ -2888,18 +2585,15 @@
         border-color: rgba(255, 255, 255, 0.10) !important;
       }
 
-      /* Answer panel in dark mode. */
       .root[data-theme="dark"] .modal-question {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #f0e9e0 !important;
         border-bottom-color: rgba(255, 255, 255, 0.08) !important;
       }
-      /* "follow-up #N" badge in the modal header */
       .root[data-theme="dark"] .modal-head .badge {
         background: rgba(255, 255, 255, 0.10) !important;
         color: #f6f1e9 !important;
       }
-      /* Ghost buttons (Ask again, etc.) */
       .root[data-theme="dark"] .ghost {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #efaaa1 !important;
@@ -2911,19 +2605,15 @@
       .root[data-theme="dark"] .ghost:disabled {
         opacity: 0.35 !important;
       }
-      /* Inline code in answers */
       .root[data-theme="dark"] .modal-body code {
         background: rgba(255, 255, 255, 0.08) !important;
         color: #f4c8bf !important;
       }
-      /* Horizontal rules in answers */
       .root[data-theme="dark"] .modal-body hr {
         border-color: rgba(255, 255, 255, 0.10) !important;
       }
-      /* Sources block (used by older flows) */
       .root[data-theme="dark"] .sources { color: #cbc4bc !important; }
       .root[data-theme="dark"] .sources b { color: #f6f1e9 !important; }
-      /* Follow-up input pill at the bottom of the modal */
       .root[data-theme="dark"] .followup input,
       .root[data-theme="dark"] .followup .fuInput {
         background: rgba(255, 255, 255, 0.06) !important;
@@ -2938,10 +2628,6 @@
         box-shadow: 0 0 0 4px rgba(153, 61, 60, 0.18) !important;
       }
 
-      /* Snippet action buttons (Jump to source / Use / Remove) — these had
-         pale cream/grey/pink backgrounds with low-contrast colored text
-         that disappeared on the dark snippet card. Rebuild with translucent
-         tints + bright text so each button is clearly identifiable. */
       .root[data-theme="dark"] .ss-item-actions .find {
         background: rgba(245, 200, 100, 0.16) !important;
         color: #FFE4A8 !important;
@@ -2969,26 +2655,19 @@
         background: rgba(255, 100, 100, 0.24) !important;
         color: #f6f1e9 !important;
       }
-      /* The follow-up bar container itself was a light-grey strip at the
-         bottom of the answer modal — looked like a white band on the
-         otherwise-dark modal. Match it to the modal surface. */
       .root[data-theme="dark"] .followup {
         background: #15243a !important;
         border-top-color: rgba(255, 255, 255, 0.08) !important;
       }
-      /* Modal footer (action button row at the bottom) — also was getting
-         a light strip in some flows. Match the modal surface. */
       .root[data-theme="dark"] .modal-foot {
         background: transparent !important;
         border-top-color: rgba(255, 255, 255, 0.08) !important;
       }
-      /* Stash footer (item count line at the bottom of the sidebar) */
       .root[data-theme="dark"] .ss-foot {
         color: #b7bdc8 !important;
         border-top-color: rgba(255, 255, 255, 0.08) !important;
       }
 
-      /* "View last answer" + "Recent prompts" chips */
       .root[data-theme="dark"] .recent-chip {
         background: rgba(255, 255, 255, 0.06) !important;
         color: #f6f1e9 !important;
@@ -3007,8 +2686,6 @@
         color: #f6f1e9 !important;
       }
 
-      /* Theme toggles in modal / stash / flashcard headers — share styling
-         with the chatbox card-head toggle for consistency */
       .modal-head .theme-toggle,
       .ss-head .theme-toggle,
       .fc-head .theme-toggle {
@@ -3047,14 +2724,6 @@
         color: #f6f1e9 !important;
       }
 
-      /* ════════════════════════════════════════════════════════════════
-         POLISH LAYER — animations, depth, motion
-         Additive on top of everything above. Strictly cosmetic — uses
-         only transform / opacity / box-shadow so nothing reflows.
-         All animations under 200ms so the UI never feels laggy.
-         Reduced-motion block at the bottom disables every motion effect
-         for users who've opted out.
-         ════════════════════════════════════════════════════════════════ */
       :host {
         --sq-ease:        cubic-bezier(0.2, 0.8, 0.2, 1);
         --sq-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -3062,9 +2731,6 @@
         --sq-dur-base:    180ms;
       }
 
-      /* Universal hover/press feel for buttons that don't already define
-         their own transition + active style. The :not() list opts out
-         elements whose own CSS already nails the interaction. */
       .root button {
         transition:
           background-color var(--sq-dur-base) var(--sq-ease),
@@ -3074,9 +2740,6 @@
           transform var(--sq-dur-fast) var(--sq-ease);
       }
       .root button:active { transform: scale(0.96); }
-      /* Preserve existing translateY-based press style for the round
-         header buttons (X, theme toggle) — they sit positioned absolute
-         with translateY(-50%). */
       .card-head .x:active,
       .card-head .theme-toggle:active { transform: translateY(-50%) scale(0.92); }
       .modal-head .x:active,
@@ -3087,9 +2750,6 @@
       .fc-head .x:active,
       .fc-head .theme-toggle:active { transform: scale(0.92); }
 
-      /* Soft elevated shadow tiers — depth layering. Light keeps shadows
-         subtle (cards float a few px above the page); dark goes deeper
-         since the surfaces are nearly black and need clearer separation. */
       .root .card,
       .root .modal,
       .root .flashcard {
@@ -3117,7 +2777,6 @@
           -12px 0 40px rgba(0, 0, 0, 0.6) !important;
       }
 
-      /* Tactile hover lift on interactive cards */
       .root .ss-item {
         transition:
           border-color var(--sq-dur-base) var(--sq-ease),
@@ -3135,7 +2794,6 @@
       }
       .root .resurface-card:hover { transform: translateY(-1px); }
 
-      /* Mini-handle springy hover so it feels alive */
       .root .mini-handle {
         transition:
           transform var(--sq-dur-base) var(--sq-ease-spring),
@@ -3144,9 +2802,6 @@
       }
       .root .mini-handle:hover { transform: translateX(-50%) translateY(-2px); }
 
-      /* Stash edge tab — keep the existing tactile transition from the
-         base styles (no lateral motion on hover). Override here is only
-         to ensure the polish layer doesn't accidentally re-spring it. */
       .root .stash-edge-tab {
         transition:
           background-color var(--sq-dur-base) var(--sq-ease),
@@ -3154,9 +2809,6 @@
           transform var(--sq-dur-base) var(--sq-ease);
       }
 
-      /* Answer modal body — fade+slide content blocks as they appear.
-         Subtle enough to register but not slow the reveal. Suppressed
-         during streaming so per-chunk rerenders don't restart it. */
       @keyframes squeebo-fade-up {
         from { opacity: 0; transform: translateY(6px); }
         to   { opacity: 1; transform: translateY(0); }
@@ -3169,7 +2821,6 @@
         animation: squeebo-fade-up var(--sq-dur-base) var(--sq-ease) both;
       }
 
-      /* Smoother source-jump pill press */
       .root .quote-jump {
         transition:
           background-color var(--sq-dur-base) var(--sq-ease),
@@ -3179,7 +2830,6 @@
       }
       .root .quote-jump:active { transform: scale(0.97); }
 
-      /* Smooth focus-ring sweep on every input/textarea */
       .root input, .root textarea, .root .prompt {
         transition:
           border-color var(--sq-dur-base) var(--sq-ease),
@@ -3187,13 +2837,6 @@
           background-color var(--sq-dur-base) var(--sq-ease);
       }
 
-      /* ════════════════════════════════════════════════════════════════
-         KEYBOARD FOCUS RINGS
-         :focus-visible only fires on keyboard tab navigation (not mouse
-         clicks), so we can give a clear visible ring without making
-         every clicked button look "selected". Brick-tinted on light,
-         brighter on dark for parity.
-         ════════════════════════════════════════════════════════════════ */
       .root button:focus-visible,
       .root .quote-jump:focus-visible,
       .root .ss-item:focus-visible,
@@ -3220,12 +2863,7 @@
         outline-offset: 2px !important;
         box-shadow: 0 0 0 4px rgba(255, 154, 69, 0.32) !important;
       }
-      /* Inputs keep their existing focus styles (custom accent border +
-         tint) — they already have clear keyboard-focus feedback. */
 
-      /* Reduced motion — accessibility. Disables every motion effect
-         and shrinks all durations to ~0 so transitions effectively
-         become instant state changes. */
       @media (prefers-reduced-motion: reduce) {
         .root *,
         .root *::before,
@@ -3241,7 +2879,6 @@
         .root .resurface-card:hover { transform: none !important; }
         .root .mini-handle:hover { transform: translateX(-50%) !important; }
       }
-      /* Search, reading and history share the same surfaces and focus colors. */
       .root {
         --heading: #993d3c;
         --surface: #f6f1e9;
@@ -3826,9 +3463,6 @@
     </div>
   `;
 
-  // ====================================================================
-  // BIND UI
-  // ====================================================================
   function bindUI() {
     const $ = (s) => shadow.querySelector(s);
     ui = {
@@ -3843,7 +3477,6 @@
       crawlProgressBar: $(".crawl-progress-bar"),
       modalQuestion: $(".modal-question"),
       modalBadge: $(".mBadge"), modalX: $(".modal .x"),
-      // sources block removed from chrome — leave the slot dropped.
       stashSave: $(".stashSave"), again: $(".again"), cardX: $(".cardX"),
       themeToggle: $(".themeToggle"),
       themeToggleIcon: $(".themeToggle .icon"),
@@ -3904,7 +3537,6 @@
       fcRm: $(".fc-rm"),
     };
 
-    // Drop zone
     ui.drop.addEventListener("click", () => ui.fileInput.click());
     ui.drop.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); ui.fileInput.click(); }
@@ -3918,14 +3550,10 @@
       handleFiles(e.dataTransfer.files);
     });
 
-    // Reveal the drop zone whenever files are being dragged anywhere on the
-    // page — gives users an affordance without keeping the zone permanently
-    // visible. Hides shortly after the drag ends (if no docs attached).
     let dropRevealTimer = 0;
     function isFileDrag(e) {
       const t = e.dataTransfer && e.dataTransfer.types;
       if (!t) return false;
-      // DataTransferItemList exposes "Files" as a type during drag
       for (let i = 0; i < t.length; i++) {
         if (t[i] === "Files" || t[i] === "application/x-moz-file") return true;
       }
@@ -3949,7 +3577,6 @@
       }, 600);
     }, true);
 
-    // Recent + stash bootstrap
     bindHistory();
     try {
       const persistedSort = localStorage.getItem("__squeebo_stash_sort");
@@ -3960,7 +3587,6 @@
     } catch (_) {}
     loadStashItems().then(() => { renderStashBadge(); renderStash(); });
 
-    // Stash sidebar
     ui.stashBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       toggleStash();
@@ -3970,7 +3596,6 @@
     ui.ssUseAll.addEventListener("click", () => useStashPrimary());
     ui.ssClear.addEventListener("click", () => clearStashStep());
 
-    // Search + sort + tag filter
     ui.ssSearch.addEventListener("input", (e) => {
       stashSearch = e.target.value;
       stashFocusIdx = -1;
@@ -3998,7 +3623,6 @@
       renderStash();
     });
 
-    // Export menu
     ui.ssExport.addEventListener("click", (e) => {
       e.stopPropagation();
       ui.ssExportMenu.classList.toggle("show");
@@ -4014,10 +3638,8 @@
     ui.ssExpJsonAll.addEventListener("click", () => { exportStashJson(false); ui.ssExportMenu.classList.remove("show"); });
     ui.ssExpJsonSel.addEventListener("click", () => { exportStashJson(true); ui.ssExportMenu.classList.remove("show"); });
 
-    // Keyboard nav inside the list
     ui.ssList.addEventListener("keydown", handleStashListKey);
 
-    // Flashcard
     ui.fcX.addEventListener("click", closeFlashcard);
     ui.fcBackdrop.addEventListener("click", closeFlashcard);
     ui.fcTitle.addEventListener("click", () => editFlashcardTitleInline());
@@ -4042,7 +3664,6 @@
       removeStashItem(i);
     });
 
-    // Mascot
     let dragMoved = false;
     ui.mascot.addEventListener("click", () => {
       if (dragMoved) { dragMoved = false; return; }
@@ -4074,18 +3695,9 @@
       drag = null;
     });
 
-    // Smooth-close: animate the card out before transitioning state so the
-    // user sees the panel lift and dissolve rather than vanishing abruptly.
     ui.cardX.addEventListener("click", () => closeCardWithAnimation("mini"));
-    // One-tap light ↔ dark toggle. Flips the user's saved preference between
-    // light and dark — skips "system" on these controls to keep them predictable;
-    // system option is still available via the options page for those who
-    // want OS-following behavior.
-    // Event delegation: one handler covers the toggle button on every header
-    // (chatbox, modal, stash sidebar, flashcard). New future toggles just need
-    // the .theme-toggle class and they'll work automatically.
     function flipTheme(e) {
-      e.stopPropagation(); // don't trigger card-head drag
+      e.stopPropagation(); 
       chrome.storage.local.get("theme", (s) => {
         const current = s.theme || "system";
         const showingDark = resolveEffectiveTheme(current) === "dark";
@@ -4100,34 +3712,24 @@
     ui.go.addEventListener("click", runQuery);
     ui.prompt.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
-      // Enter submits the question.
-      // Shift+Enter inserts a newline. Cmd/Ctrl+Enter kept as a power-user
-      // alias so existing muscle memory still works.
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         runQuery();
       }
     });
 
-    // ⚡ Summarize & stash — runs a fixed prompt against the CURRENT page only
-    // (not the whole site) and auto-saves the answer once it streams in.
     ui.quickSummarize.addEventListener("click", () => {
       const FIXED_PROMPT =
         "Give me a 5-bullet TL;DR of this page. Each bullet should be one sentence " +
         "capturing a distinct key point. Pull out names, numbers, and quoted phrases verbatim.";
       ui.prompt.value = FIXED_PROMPT;
       autoStashOnDone = true;
-      nextScopeOverride = "page"; // summarize is always about the page in view
+      nextScopeOverride = "page"; 
       runQuery();
     });
 
-    // Scan-mode toggle — restore the user's working choice from localStorage,
-    // or migrate from the older two-option preference, or fall back to the
-    // options-page default (async). Buttons are rendered by the module-scope
-    // renderScanModeButtons() so the options page can trigger a refresh too.
     try {
       const saved = localStorage.getItem("__squeebo_scan_mode");
-      // Legacy "quick" preference now maps to "deep" (Quick scan was removed)
       if (saved === "quick") {
         scanMode = "deep";
         try { localStorage.setItem("__squeebo_scan_mode", "deep"); } catch (_) {}
@@ -4137,11 +3739,9 @@
         const legacy = localStorage.getItem("__squeebo_scope_pref");
         if (legacy === "page") scanMode = "page";
         else if (legacy === "site") scanMode = "deep";
-        // Also check options-page default (async — re-renders if found)
         try {
           chrome.storage.local.get("defaultScanMode", (s) => {
             if (s && !localStorage.getItem("__squeebo_scan_mode")) {
-              // Migrate any legacy "quick" default to "deep"
               const resolved = s.defaultScanMode === "quick" ? "deep" : s.defaultScanMode;
               if (resolved && SCAN_MODES[resolved]) {
                 scanMode = resolved;
@@ -4154,7 +3754,6 @@
     } catch (_) {}
     renderScanModeButtons();
 
-    // Stash-aware questions: debounced relevance check on prompt input
     ui.prompt.addEventListener("input", () => {
       if (relatedStashTimer) clearTimeout(relatedStashTimer);
       relatedStashTimer = setTimeout(updateRelatedStashPill, 350);
@@ -4165,16 +3764,12 @@
       ui.rsToggle.textContent = includeRelatedStash ? "✓ included" : "+ include";
     });
 
-    // Resurface — refresh on click of the reroll, click of the card opens flashcard
     ui.resurfaceReroll.addEventListener("click", () => renderResurface(true));
     ui.resurfaceCard.addEventListener("click", () => {
       const id = ui.resurfaceCard.dataset.id;
       if (id) openFlashcardById(id);
     });
 
-    // Quote-jump pills delegation — clicking a verbatim quote in the answer
-    // scrolls the underlying page to the source passage and highlights it.
-    // This is the in-line replacement for the old "Highlight on page" button.
     ui.modalBody.addEventListener("click", (e) => {
       const pill = e.target.closest(".quote-jump");
       if (!pill) return;
@@ -4184,8 +3779,6 @@
       jumpToQuoteText(quoteText);
     });
 
-    // Save button now does BOTH: writes the answer to clipboard AND saves it
-    // as a list item. One button, two actions, no decision required.
     ui.stashSave.addEventListener("click", async () => {
       if (!lastAnswer) return;
       try { await navigator.clipboard.writeText(lastAnswer); } catch (_) {}
@@ -4193,7 +3786,6 @@
       flash(ui.stashSave, "Copied + saved ✓");
     });
     ui.again.addEventListener("click", () => { ui.prompt.value = ""; setState("expanded"); });
-    // Persist the chatbox and mini handle positions per site.
     makeDraggable({
       target: ui.cornerEl,
       handle: $(".card-drag-handle"),
@@ -4206,13 +3798,8 @@
       isInteractive: (el) => !!(el && el.closest && el.closest(".mh-x"))
     });
 
-    // Mini handle behavior:
-    //   - Click anywhere on the pill → re-expand the chatbox
-    //   - Click the small × inside → fully close (state = hidden)
-    //   - Enter / Space when focused → re-expand (keyboard accessibility)
-    //   - Drag (pointermove > 4px) → reposition; suppress click after
     ui.miniHandle.addEventListener("click", (e) => {
-      if (e.target.closest(".mh-x")) return; // handled by inner X
+      if (e.target.closest(".mh-x")) return; 
       if (miniHandleDragController && miniHandleDragController.wasDragged()) return;
       setState("expanded");
     });
@@ -4238,7 +3825,6 @@
 
     ui.hlClear.addEventListener("click", () => { clearHighlights(); updateHlClear(); });
 
-    // Idle blink
     setInterval(() => {
       if (state !== "hidden") {
         ui.mascot.classList.add("blink");
@@ -4249,8 +3835,6 @@
     setState(state);
   }
 
-  // Renders the scan-mode segmented toggle from SCAN_MODES. Module-scope so
-  // other code paths (options-page broadcast, etc.) can trigger a refresh.
   function renderScanModeButtons() {
     if (!shadow) return;
     const toggleEl = shadow.querySelector(".scanModeToggle");
@@ -4291,7 +3875,6 @@
         if (state === "scanning" || state === "results") { setState("mini"); return; }
         if (lastHighlights.length > 0) { clearHighlights(); return; }
       }
-      // "/" focuses stash search (when sidebar is open, and not already typing in a field)
       if (e.key === "/" && stashOpen) {
         const t = e.target;
         const tag = t && t.tagName;
@@ -4302,10 +3885,6 @@
           ui.ssSearch.select();
         }
       }
-      // Cmd/Ctrl+K — power-user shortcut to summon / dismiss Squeebo.
-      // Mirrors the toolbar button click without taking your hands off
-      // the keyboard. Doesn't fire while typing in a Squeebo input so
-      // you can still use the same shortcut in the host page.
       if (e.key === "k" && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
         const target = e.target;
         const isSqueeboField = target && shadow && shadow.contains(target);
@@ -4317,7 +3896,6 @@
         }
       }
     });
-    // Track selection inside the modal answer for the Highlight button label
     document.addEventListener("selectionchange", () => {
       if (!ui || !ui.modalBody) return;
       let sel = null;
@@ -4349,15 +3927,12 @@
   }
 
   function flash(btn, txt) {
-    if (!btn) return; // null-safe — flash callers may target removed elements
+    if (!btn) return; 
     const orig = btn.textContent;
     btn.textContent = txt;
     setTimeout(() => (btn.textContent = orig), 1100);
   }
 
-  // ====================================================================
-  // HISTORY
-  // ====================================================================
   function bindHistory() {
     shadow.querySelectorAll(".history-open").forEach((button) => {
       button.addEventListener("click", async () => {
@@ -4532,15 +4107,10 @@
     ui.fuInput.focus();
   }
 
-  // ====================================================================
-  // STASH 2.0 — search, sort, tags, pin, multi-select, undo, export
-  // ====================================================================
 
-  // ---- Migration / IDs / dedupe key ----
   function genStashId() {
     return "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   }
-  // Adds id, tags, pinned defaults to legacy items. Returns whether anything changed.
   function migrateStashItems(items) {
     let changed = false;
     const out = (items || []).map((raw) => {
@@ -4553,7 +4123,6 @@
     });
     return { items: out, changed };
   }
-  // Normalize text for dedupe — collapse whitespace, lowercase, trim, drop a few quirks.
   function normalizeStashKey(s) {
     return String(s || "")
       .replace(/\s+/g, " ")
@@ -4563,21 +4132,17 @@
       .trim()
       .toLowerCase();
   }
-  // Hard cap: drop oldest UNPINNED items until under cap. Pinned items stay no matter what.
   function pruneToCap(items) {
     const pinned = items.filter((x) => x.pinned);
     const unpinned = items.filter((x) => !x.pinned);
     if (unpinned.length <= STASH_CAP) return { items, dropped: 0 };
-    // Keep newest unpinned (assume sorted newest-first by savedAt — sort just in case).
     unpinned.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
     const keep = unpinned.slice(0, STASH_CAP);
     const dropped = unpinned.length - STASH_CAP;
-    // Recombine while preserving order: pinned first (chronological), then kept unpinned.
     pinned.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
     return { items: [...pinned, ...keep], dropped };
   }
 
-  // ---- IO ----
   async function loadStashItems() {
     const { stash = [] } = await chrome.storage.local.get("stash");
     const { items, changed } = migrateStashItems(stash);
@@ -4596,43 +4161,35 @@
     if (opts.toast) flashSavedToast(opts.toast);
   }
 
-  // ---- Resurface ("From your stash" mini-card) ----
-  // Picks one item to surface in the corner card. Prefers items saved on this
-  // calendar day in past months; falls back to a random item older than a week.
-  let resurfaceShownIds = new Set(); // session memory — don't show same item twice in a row
+  let resurfaceShownIds = new Set(); 
   function pickResurfaceItem() {
     const candidates = stashCache.filter((x) => !pendingRemovals.has(x.id) && (x.text || "").length > 0);
     if (candidates.length === 0) return null;
     const now = new Date();
     const today = now.getDate();
     const thisMonth = now.getMonth();
-    // "On this day" — items saved on the same calendar day in a past month/year
     const onThisDay = candidates.filter((it) => {
       if (!it.savedAt) return false;
       const d = new Date(it.savedAt);
       const ageMs = now.getTime() - it.savedAt;
       return d.getDate() === today &&
-             ageMs > 14 * 24 * 60 * 60 * 1000 && // at least 2 weeks old
+             ageMs > 14 * 24 * 60 * 60 * 1000 && 
              !resurfaceShownIds.has(it.id);
     });
     if (onThisDay.length) return onThisDay[Math.floor(Math.random() * onThisDay.length)];
-    // Fall back: items older than a week, not already shown this session
     const old = candidates.filter((it) => {
       const ageMs = now.getTime() - (it.savedAt || 0);
       return ageMs > 7 * 24 * 60 * 60 * 1000 && !resurfaceShownIds.has(it.id);
     });
     if (old.length) return old[Math.floor(Math.random() * old.length)];
-    // Last resort: any item, even recent
     const remaining = candidates.filter((it) => !resurfaceShownIds.has(it.id));
     if (remaining.length) return remaining[Math.floor(Math.random() * remaining.length)];
-    // All shown this session — reset and pick anything
     resurfaceShownIds.clear();
     return candidates[Math.floor(Math.random() * candidates.length)];
   }
   function renderResurface(force) {
     if (!ui) return;
     const eligible = stashCache.filter((x) => !pendingRemovals.has(x.id)).length;
-    // Only show the resurface row if user has a meaningful stash collection.
     if (eligible < 5) {
       ui.resurface.hidden = true;
       return;
@@ -4647,7 +4204,6 @@
     const ageMs = Date.now() - (item.savedAt || Date.now());
     const ageDays = Math.floor(ageMs / (24 * 60 * 60 * 1000));
     let whenTxt = "saved " + timeAgo(item.savedAt || Date.now());
-    // Special "on this day" badging
     if (ageDays >= 14) {
       const d = new Date(item.savedAt);
       if (d.getDate() === new Date().getDate()) {
@@ -4666,10 +4222,6 @@
     ui.resurfaceCard.appendChild(when);
   }
 
-  // ---- Relevance detection (for stash-aware questions) ----
-  // Cheap local keyword-overlap scoring — no LLM call. Tokenizes the query
-  // (3+ char tokens minus stopwords) and counts matches in each item's
-  // label + tags + first chunk of text. Returns top items above a threshold.
   function findRelevantStashItems(query, limit) {
     const q = String(query || "").toLowerCase().replace(/[^\w\s'-]/g, " ");
     const tokens = q.split(/\s+/)
@@ -4685,7 +4237,6 @@
       for (const t of tokenSet) {
         if (hay.includes(t)) score++;
       }
-      // Bonus for label/tag matches (more meaningful than body matches)
       const labelHay = ((item.label || "") + " " + (item.tags || []).join(" ")).toLowerCase();
       for (const t of tokenSet) {
         if (labelHay.includes(t)) score += 2;
@@ -4707,7 +4258,6 @@
     relatedStashCache = matches;
     if (matches.length === 0) {
       ui.relatedStash.hidden = true;
-      // Reset toggle when no matches
       includeRelatedStash = false;
       ui.relatedStashPill.classList.remove("on");
       return;
@@ -4717,12 +4267,10 @@
     ui.rsToggle.textContent = includeRelatedStash ? "✓ included" : "+ include";
   }
 
-  // ---- View (filter/sort) ----
   function getFilteredStash() {
     const q = stashSearch.trim().toLowerCase();
     const tag = stashTagFilter;
     let arr = stashCache.filter((item) => {
-      // Hide items that are currently in pendingRemoval limbo
       if (pendingRemovals.has(item.id)) return false;
       if (tag && !(item.tags || []).includes(tag)) return false;
       if (!q) return true;
@@ -4735,7 +4283,6 @@
       ].join(" ").toLowerCase();
       return hay.includes(q);
     });
-    // Sort: pinned always first (newest pinned first), then the rest by chosen sort.
     const cmpNewest = (a, b) => (b.savedAt || 0) - (a.savedAt || 0);
     const cmpOldest = (a, b) => (a.savedAt || 0) - (b.savedAt || 0);
     const cmpAlpha  = (a, b) => (a.label || a.text || "").localeCompare(b.label || b.text || "");
@@ -4776,7 +4323,6 @@
     }
   }
 
-  // ---- Rendering ----
   function renderStashBadge() {
     if (!ui) return;
     const visible = stashCache.filter((x) => !pendingRemovals.has(x.id)).length;
@@ -4784,7 +4330,6 @@
     ui.stashBtn.classList.toggle("active", stashOpen);
     ui.stashBtn.querySelector(".count").textContent = visible;
     ui.ssCount.textContent = visible;
-    // Edge tab — visible whenever the stash has items AND the sidebar is closed.
     if (ui.stashEdgeTab) {
       ui.stashEdgeTab.classList.toggle("empty", visible === 0);
       ui.seCount.textContent = visible;
@@ -4804,24 +4349,18 @@
         ui.stashEdgeTab.focus();
       }
     }
-    // Hide the edge tab while the sidebar is open; re-show when minimized.
     if (ui.stashEdgeTab) ui.stashEdgeTab.classList.toggle("hidden-by-sidebar", stashOpen);
     if (stashOpen) {
       renderStash();
-      // Reset any pending "Clear all" confirm state when opening
       resetClearConfirm();
     } else {
-      // Closing the sidebar dismisses any export menu
       if (ui.ssExportMenu) ui.ssExportMenu.classList.remove("show");
     }
   }
-  // Visual nudge: pulse the edge tab when an item was just saved (e.g. via
-  // the right-click context menu) — helps the user notice the stash is alive.
   function bumpEdgeTab() {
     if (!ui || !ui.stashEdgeTab) return;
-    if (stashOpen) return; // pointless to pulse when sidebar is already showing
+    if (stashOpen) return; 
     ui.stashEdgeTab.classList.remove("bump");
-    // Force reflow so the animation can replay if it was already running
     void ui.stashEdgeTab.offsetWidth;
     ui.stashEdgeTab.classList.add("bump");
     setTimeout(() => ui.stashEdgeTab && ui.stashEdgeTab.classList.remove("bump"), 700);
@@ -4842,7 +4381,6 @@
   }
 
   function renderTagFilter() {
-    // Tags are retained on saved items even when the filter is hidden.
     if (!ui) return;
     ui.ssTagFilter.classList.remove("show");
     if (stashTagFilter) stashTagFilter = "";
@@ -4883,7 +4421,6 @@
       ui.ssList.appendChild(wrap);
     });
 
-    // Restore keyboard focus highlight if applicable
     if (stashFocusIdx >= 0 && stashFocusIdx < filtered.length) {
       const els = ui.ssList.querySelectorAll(".ss-item");
       els[stashFocusIdx]?.classList.add("kb-focused");
@@ -4907,7 +4444,6 @@
     if (selectedStashIds.has(item.id)) wrap.classList.add("selected");
     wrap.dataset.id = item.id;
 
-    // Top row: checkbox + label + pin
     const top = document.createElement("div");
     top.className = "ss-row";
     const cb = document.createElement("input");
@@ -4944,7 +4480,6 @@
     top.appendChild(pin);
     wrap.appendChild(top);
 
-    // Body text — with search-hit highlighting if there's a query
     const txt = document.createElement("div");
     txt.className = "ss-text";
     txt.title = "Click to view full text";
@@ -4973,7 +4508,6 @@
     meta.appendChild(when);
     wrap.appendChild(meta);
 
-    // Action buttons
     const acts = document.createElement("div");
     acts.className = "ss-item-actions";
 
@@ -5015,17 +4549,15 @@
       mk.className = "search-hit"; mk.textContent = m[0];
       frag.appendChild(mk);
       last = m.index + m[0].length;
-      if (m.index === re.lastIndex) re.lastIndex++; // safety against zero-length
+      if (m.index === re.lastIndex) re.lastIndex++; 
     }
     if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
     return frag;
   }
 
-  // ---- Lookups ----
   function findItemIdx(id) { return stashCache.findIndex((x) => x.id === id); }
   function findItemById(id) { return stashCache.find((x) => x.id === id) || null; }
 
-  // ---- Use (single / selected / all visible) ----
   function useStashItemById(id) {
     const item = findItemById(id);
     if (!item) return;
@@ -5038,7 +4570,7 @@
     toggleStash(false);
     if (state === "mini" || state === "hidden") setState("expanded");
   }
-  function useStashItem(i) { // legacy index API kept for callers that still use it
+  function useStashItem(i) { 
     const item = stashCache[i];
     if (item) useStashItemById(item.id);
   }
@@ -5056,9 +4588,6 @@
     toggleStash(false);
     if (state === "mini" || state === "hidden") setState("expanded");
   }
-  // The "Use all in next question" button is context-aware:
-  //   - If items are checkbox-selected, use those
-  //   - Else use ALL currently visible (filtered) items
   function useStashPrimary() {
     if (selectedStashIds.size > 0) {
       useStashByIds(Array.from(selectedStashIds));
@@ -5068,13 +4597,11 @@
     const visible = getFilteredStash();
     useStashByIds(visible.map((x) => x.id));
   }
-  function useAllStash() { useStashPrimary(); } // alias for any external caller
+  function useAllStash() { useStashPrimary(); } 
 
-  // ---- Selection ----
   function toggleSelect(id, rangeAnchorVisibleIdx) {
     if (selectedStashIds.has(id)) selectedStashIds.delete(id);
     else selectedStashIds.add(id);
-    // Shift-click range select: select the range from lastSelectedIdx to current.
     if (rangeAnchorVisibleIdx != null && lastSelectedIdx >= 0) {
       const visible = getFilteredStash();
       const start = Math.min(lastSelectedIdx, rangeAnchorVisibleIdx);
@@ -5088,7 +4615,6 @@
   }
   function clearSelection() { selectedStashIds.clear(); renderStash(); }
 
-  // ---- Pin ----
   async function togglePinById(id) {
     const idx = findItemIdx(id);
     if (idx < 0) return;
@@ -5096,7 +4622,6 @@
     await saveStash(stashCache, { toast: stashCache[idx].pinned ? "📌 Pinned" : "📍 Unpinned" });
   }
 
-  // ---- Tags ----
   async function removeTagFromItem(id, tag) {
     const idx = findItemIdx(id);
     if (idx < 0) return;
@@ -5123,7 +4648,6 @@
       const tags = input.value.split(",")
         .map((t) => t.trim().toLowerCase().replace(/^#/, ""))
         .filter((t) => t && t.length <= 32);
-      // dedupe
       stashCache[idx].tags = Array.from(new Set(tags));
       await saveStash(stashCache);
     };
@@ -5135,29 +4659,18 @@
     });
   }
 
-  // ---- Save current modal answer ----
-  // (Same plain-text scrub + markdown preservation as before, but with new
-  //  dedupe + cap pipeline, and id/tags/pinned defaults.)
-  // Double-click guard for save — fast clicks shouldn't fire two writes
-  // (the dedupe in pruneToCap already prevents duplicate items, but extra
-  // writes thrash storage + fire two "Saved" toasts).
   let saveInFlight = false;
   async function saveAnswerToStash() {
     if (saveInFlight) return;
     const md = (lastAnswer || "").trim();
     if (!md) return;
     saveInFlight = true;
-    // Strip verbatim "> ..." source-quote lines from the visible saved item
-    // (cleaner card), but PRESERVE them separately as `sourceQuotes` so the
-    // "Find on page" cascade can match them verbatim — they're literally
-    // copied from the source page, so they're the most reliable anchor
-    // for jump-to-source after the LLM paraphrase has drifted.
     const sourceQuotes = (md.match(/^>\s?.+$/gm) || [])
       .map((l) => l.replace(/^>\s?/, "").trim())
       .filter((q) => q.length >= 12);
     const stripBlockquotes = (s) => s
-      .replace(/^>\s?.*$/gm, "")        // drop the whole quote line
-      .replace(/\n{3,}/g, "\n\n")       // collapse blank gaps left behind
+      .replace(/^>\s?.*$/gm, "")        
+      .replace(/\n{3,}/g, "\n\n")       
       .trim();
     const cleanMd = stripBlockquotes(md);
     const plain = cleanMd
@@ -5171,11 +4684,9 @@
       id: genStashId(),
       text: plain,
       formatted: cleanMd,
-      sourceQuotes,                     // verbatim quotes for accurate jump-to-source
+      sourceQuotes,                     
       url: location.href,
       title: document.title || location.href,
-      // Label intentionally left empty — auto-label (Haiku) fills in a smart
-      // 4-7 word title. No more "Q: <full question>" prefix clutter.
       label: "",
       tags: [],
       pinned: false,
@@ -5193,23 +4704,15 @@
     if (dropped > 0) {
       setTimeout(() => flashSavedToast(`List full — dropped ${dropped} oldest unpinned`), 800);
     }
-    // Ask background to fill in a smart label via Haiku (label is empty)
     chrome.runtime.sendMessage({ type: "SQUEEBO_AUTO_LABEL", itemId: item.id }).catch(() => {});
-    // Release guard a moment after the save flow completes so any rapid
-    // double-click is suppressed but legitimate re-saves work cleanly.
     setTimeout(() => { saveInFlight = false; }, 500);
   }
 
-  // ---- Remove + undo ----
-  // Schedules removals: items disappear from view immediately, but stay in
-  // stashCache + storage until the undo timer expires. This way undo is just
-  // "cancel the scheduled deletion" — no need to splice items back in.
   async function removeStashByIds(ids) {
     if (!ids || !ids.length) return;
     const items = ids.map(findItemById).filter(Boolean);
     if (!items.length) return;
     for (const it of items) {
-      // Avoid scheduling twice
       if (pendingRemovals.has(it.id)) continue;
       pendingRemovals.set(it.id, { item: it, timer: null });
     }
@@ -5218,14 +4721,12 @@
     renderStash();
     showUndoToast(items);
   }
-  // Legacy index API — bridge to ID-based path.
   async function removeStashItem(i) {
     const item = stashCache[i];
     if (!item) return;
     return removeStashByIds([item.id]);
   }
   function showUndoToast(items) {
-    // Stack/replace: only show one toast at a time. If one already exists, kill it.
     document.querySelectorAll(".ss-undo-toast").forEach((el) => el.remove());
     const toast = document.createElement("div");
     toast.className = "ss-undo-toast";
@@ -5243,7 +4744,6 @@
     document.documentElement.appendChild(toast);
     requestAnimationFrame(() => toast.classList.add("show"));
     const timer = setTimeout(async () => {
-      // Commit: actually drop these from storage now.
       for (const id of ids) pendingRemovals.delete(id);
       stashCache = stashCache.filter((x) => !ids.includes(x.id));
       try { await chrome.storage.local.set({ stash: stashCache }); } catch (_) {}
@@ -5252,7 +4752,6 @@
       toast.classList.remove("show");
       setTimeout(() => toast.remove(), 320);
     }, UNDO_MS);
-    // Attach timer to all ids so a later undo can clear it
     for (const id of ids) {
       const p = pendingRemovals.get(id);
       if (p) { p.timer = timer; p.toastEl = toast; }
@@ -5273,17 +4772,14 @@
     if (stashOpen) renderStash();
   }
 
-  // ---- Clear all (inline two-step confirm; no native confirm()) ----
   function clearStashStep() {
     if (!pendingClear) {
       pendingClear = true;
       ui.ssClear.classList.add("confirming");
       ui.ssClear.textContent = "Click again to confirm";
-      // Auto-cancel after 4s if not confirmed
       setTimeout(resetClearConfirm, 4000);
       return;
     }
-    // Confirmed — perform.
     resetClearConfirm();
     performClearStash();
   }
@@ -5294,7 +4790,6 @@
     ui.ssClear.textContent = "Clear all";
   }
   async function performClearStash() {
-    // Pinned items survive a "clear all" — that's the whole point of pinning.
     const pinned = stashCache.filter((x) => x.pinned);
     const removed = stashCache.filter((x) => !x.pinned);
     if (!removed.length) {
@@ -5308,10 +4803,8 @@
     renderStash();
     flashSavedToast(`Cleared ${removed.length} item${removed.length === 1 ? "" : "s"}${pinned.length ? ` (kept ${pinned.length} pinned)` : ""}`);
   }
-  // Backwards-compat — old callsites used clearStash()
   function clearStash() { clearStashStep(); }
 
-  // ---- Inline label edit (existing flow, ID-based) ----
   function startEditLabelById(id) {
     const idx = findItemIdx(id);
     if (idx < 0) return;
@@ -5339,19 +4832,16 @@
       else if (e.key === "Escape") { e.preventDefault(); cancel(); }
     });
   }
-  // Index-based shim for any legacy caller
   function startEditLabel(i) {
     const item = stashCache[i];
     if (item) startEditLabelById(item.id);
   }
 
-  // ---- Flashcard open by ID (delegates to existing index-based open) ----
   function openFlashcardById(id) {
     const idx = findItemIdx(id);
     if (idx >= 0) openFlashcard(idx);
   }
 
-  // ---- Export ----
   function selectedOrAllForExport(selectedOnly) {
     if (selectedOnly) {
       const ids = Array.from(selectedStashIds);
@@ -5373,7 +4863,6 @@
       const head = item.label || `Snippet ${i + 1}`;
       lines.push(`## ${head}`);
       if (item.pinned) lines.push("📌 *pinned*");
-      // Tags omitted from export while UI tags are disabled.
       const body = (item.formatted || item.text || "").trim();
       lines.push("");
       lines.push(body);
@@ -5430,7 +4919,6 @@
     }
   }
 
-  // ---- Keyboard nav inside the stash list ----
   function moveStashFocus(delta) {
     const visible = getFilteredStash();
     if (!visible.length) { stashFocusIdx = -1; return; }
@@ -5479,9 +4967,6 @@
     }
   }
 
-  // ====================================================================
-  // FLASHCARD
-  // ====================================================================
   function openFlashcard(index) {
     const item = stashCache[index];
     if (!item) return;
@@ -5493,9 +4978,6 @@
       ui.fcBody.classList.remove("plain");
       ui.fcBody.innerHTML = renderMarkdown(autoNumberRecipeSteps(item.formatted));
     } else if (item.text && item.text.trim()) {
-      // No rich markup was captured (e.g. a plain-text fallback selection).
-      // Try to upgrade the plain text the same way — recipes commonly paste
-      // as just "Steps:\n\nstep1\nstep2..." with no other formatting.
       const upgraded = autoNumberRecipeSteps(item.text);
       if (/^\s*\d+\.\s/m.test(upgraded)) {
         ui.fcBody.classList.remove("plain");
@@ -5570,23 +5052,12 @@
     flashSavedToast(`Opening source page — Squeebo will jump to it when it loads`);
   }
 
-  // Same-page jump for a stash item — uses the cascading match strategy:
-  //   0. Verbatim source quotes (saved from Squeebo answers — most accurate)
-  //   1. Stable selector from sourceMeta.domPath (if it still resolves)
-  //   2. Exact phrase match (findFullPhraseOnPage)
-  //   3. Heading-disambiguated text match (text near sourceMeta.nearbyHeading)
-  //   4. Fuzzy match via highlightTextOnPage
-  //   5. Last resort: search by first/last sentence of the snippet
   function jumpToStashOnSamePage(item) {
     clearHighlights();
     const snippet = (item.text || "").trim();
     if (!snippet) return;
     const meta = item.sourceMeta || {};
 
-    // ─── Strategy 0: verbatim source quotes ────────────────────────────
-    // Saved Squeebo answers carry the original "> ..." page quotes that
-    // were used as sources. These are copy-pasted from the page so they
-    // match verbatim — try them BEFORE the LLM paraphrase in item.text.
     if (Array.isArray(item.sourceQuotes) && item.sourceQuotes.length) {
       dlog("jump: trying", item.sourceQuotes.length, "saved source quote(s)");
       let hitCount = 0;
@@ -5596,7 +5067,6 @@
         hitCount += lastHighlights.length - before;
       }
       if (hitCount > 0) {
-        // Prune noise-area hits if there are clean alternatives
         const clean = lastHighlights.filter((m) => !isInsideNoiseArea(m));
         if (clean.length > 0 && clean.length !== lastHighlights.length) {
           pruneNoiseAreaHighlights();
@@ -5609,16 +5079,13 @@
       }
     }
 
-    // ─── Strategy 1: stable selector ───────────────────────────────────
     if (meta.domPath) {
       try {
         const el = document.querySelector(meta.domPath);
         if (el && el.textContent && containsFuzzy(el.textContent, snippet)) {
-          // Found it directly. Apply block highlight to the element and scroll.
           ensureBlockHighlightStyles();
           el.classList.add("squeebo-block-hl");
           blockHighlights.push(el);
-          // Inline-highlight the actual snippet text within the element too
           findFullPhraseOnPage(snippet);
           scheduleBlockHighlightFade();
           scrollBlockIntoCenter(el);
@@ -5628,10 +5095,6 @@
       } catch (_) {}
     }
 
-    // ─── Strategy 2: multi-phrase exact match ──────────────────────────
-    // Shape-aware: splits the snippet into list items / paragraphs /
-    // sentences and matches each so the block expander sees the FULL
-    // extent of what was saved, not just one fragment.
     findAllPhrasesOnPage(snippet);
     if (lastHighlights.length > 0) {
       const block = applyBlockHighlight(lastHighlights);
@@ -5645,7 +5108,6 @@
       return;
     }
 
-    // ─── Strategy 3: heading-disambiguated text match ─────────────────
     if (meta.nearbyHeading) {
       const headingEl = findElementByHeadingText(meta.nearbyHeading);
       if (headingEl) {
@@ -5666,7 +5128,6 @@
       }
     }
 
-    // ─── Strategy 4: fuzzy multi-term highlight ───────────────────────
     const fuzzyCount = highlightTextOnPage([snippet]);
     if (fuzzyCount > 0 && lastHighlights[0]) {
       const block = applyBlockHighlight(lastHighlights);
@@ -5677,7 +5138,6 @@
       return;
     }
 
-    // ─── Strategy 5: first / last sentence search ─────────────────────
     const sentences = snippet.split(/(?<=[.!?])\s+/).filter((s) => s.length > 12);
     for (const s of sentences.slice(0, 3)) {
       if (findFullPhraseOnPage(s) > 0) {
@@ -5692,20 +5152,14 @@
     flashSavedToast("Couldn't locate the saved passage on this page");
   }
 
-  // True if `haystack` contains `needle` after normalization (whitespace +
-  // smart quotes + dashes folded). Used for "does this element actually
-  // contain the snippet" checks in the cascade.
   function containsFuzzy(haystack, needle) {
     const h = normalizeSearch(haystack).toLowerCase();
     const n = normalizeSearch(needle).toLowerCase();
     if (n.length < 12) return h.includes(n);
-    // For long needles, accept if the first ~40 chars match somewhere
     const head = n.slice(0, 40);
     return h.includes(head);
   }
 
-  // Locate the heading element whose text matches the saved nearbyHeading.
-  // Walks all h1-h6 looking for an exact or near-exact textual match.
   function findElementByHeadingText(headingText) {
     if (!headingText) return null;
     const target = headingText.replace(/\s+/g, " ").trim().toLowerCase();
@@ -5717,18 +5171,12 @@
       const txt = (h.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
       if (!txt) continue;
       if (txt === target || txt.includes(target) || target.includes(txt)) {
-        // Prefer the shortest matching heading (least likely to be a wrapper)
         if (txt.length < bestLen) { best = h; bestLen = txt.length; }
       }
     }
     return best;
   }
 
-  // Find the meaningful section a heading "owns" — either an explicit
-  // <section> ancestor, or all siblings until the next same-or-higher
-  // heading. We wrap them in a virtual block by returning the parent and
-  // letting the caller scroll/highlight that, OR just return the heading
-  // when there's nothing else useful.
   function findHeadingSection(headingEl) {
     if (!headingEl) return null;
     const sec = headingEl.closest("section, article, aside, main");
@@ -5748,8 +5196,6 @@
   }
 
   function flashSavedToast(snippet) {
-    // Cap concurrent toasts — fast-clicking would otherwise stack a wall of
-    // pills on the right edge. Pop the oldest when 2 are already visible.
     const existing = document.querySelectorAll("[data-squeebo-toast='1']");
     if (existing.length >= 2) {
       const oldest = existing[0];
@@ -5784,9 +5230,6 @@
     }, 2400);
   }
 
-  // ====================================================================
-  // PDF ATTACH
-  // ====================================================================
   async function handleFiles(fileList) {
     const files = Array.from(fileList || []).filter(
       (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name)
@@ -5832,8 +5275,6 @@
       chip.appendChild(rm);
       ui.docs.appendChild(chip);
     });
-    // Keep the drop zone visible while at least one doc is attached so the
-    // user can still drop more or visually see the attach affordance.
     if (ui.drop) ui.drop.classList.toggle("show", attachedDocs.length > 0);
   }
   async function loadPdfJs() {
@@ -5862,21 +5303,10 @@
     return out.join("\n\n");
   }
 
-  // ====================================================================
-  // QUERY FLOW
-  // ====================================================================
-  // ----- Conversational "save this" intent -------------------------------
-  // If the user types a short save-style command in the prompt input (e.g.
-  // "save this", "bookmark this", "remember this"), treat it as a shortcut
-  // for the existing Save button instead of running a new AI query.
-  // Keeps the Save button as the visible fallback; this just shaves clicks.
   const SAVE_INTENT_RE = new RegExp(
     "^\\s*(?:please\\s+|pls\\s+|hey\\s+squeebo[,\\s]+)?" +
-      // verb: save / bookmark / remember / stash / keep / pin / store / add
       "(?:save|bookmark|remember|stash|keep|pin|store|add)" +
-      // optional object: "this", "it", "snippet", "answer", "that", "this answer", "this one", "this for me", etc.
       "(?:\\s+(?:this|that|it|me|us)?\\s*(?:answer|response|reply|snippet|note|result|one)?(?:\\s+(?:to|in|on)\\s+(?:my\\s+)?(?:list|stash|library|bookmarks?))?(?:\\s+(?:for|please|pls)\\s*(?:me|us)?)?)?" +
-      // optional trailing punctuation
       "[.!\\s]*$",
     "i"
   );
@@ -5884,16 +5314,10 @@
     if (!text) return false;
     const s = String(text).trim();
     if (!s) return false;
-    // Guard: must be short — a long sentence that happens to start with
-    // "save..." is probably a real question, not a save command.
     if (s.length > 40) return false;
-    // Bare verb ("save") is also valid.
     if (/^(?:save|bookmark|remember|stash|keep|pin|store)[.!\s]*$/i.test(s)) return true;
     return SAVE_INTENT_RE.test(s);
   }
-  // Has the current `lastAnswer` already been written to the stash?
-  // Compared with the same normalizer the regular save flow uses so the
-  // two paths stay in sync.
   async function isCurrentAnswerAlreadySaved() {
     const md = (lastAnswer || "").trim();
     if (!md) return false;
@@ -5913,8 +5337,6 @@
       return false;
     }
   }
-  // Run the conversational save. Clears the prompt input, animates the
-  // save button so the user sees what just happened, and shows a toast.
   async function runConversationalSave() {
     if (!lastAnswer) {
       flashSavedToast("Nothing to save yet — ask a question first");
@@ -5922,38 +5344,27 @@
     }
     if (await isCurrentAnswerAlreadySaved()) {
       flashSavedToast("Already saved ✓");
-      // Clear the prompt so the user can keep typing.
       ui.prompt.value = "";
       try { ui.prompt.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-      // Pulse the save button so the user knows where it lives.
       if (ui.stashSave) flash(ui.stashSave, "Already saved");
       return;
     }
-    // Echo the existing one-click save flow: clipboard + stash + toast.
     try { await navigator.clipboard.writeText(lastAnswer); } catch (_) {}
     await saveAnswerToStash();
     ui.prompt.value = "";
     try { ui.prompt.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-    // saveAnswerToStash() already fires "Saved answer to your list" — keep
-    // a second, terser toast off to avoid double-flashing.
   }
 
-  // In-flight guard for the main query. Prevents Enter-mashing or fast-clicks
-  // from kicking off duplicate scans (which would race in background.js and
-  // mangle the conversation history).
   let queryInFlight = false;
   async function runQuery() {
     if (queryInFlight) return;
     const prompt = ui.prompt.value.trim();
     if (!prompt) { ui.prompt.focus(); return; }
-    // Conversational save shortcut — intercept BEFORE we clear lastAnswer.
     if (isSaveCommand(prompt)) {
       await runConversationalSave();
       return;
     }
     queryInFlight = true;
-    // Resolve scan mode → concrete crawler settings. The "Summarize & save"
-    // path uses a one-shot override that always pins to page-only.
     const overrideModeKey = nextScopeOverride === "page" ? "page" : null;
     nextScopeOverride = null;
     const activeMode = SCAN_MODES[overrideModeKey] || SCAN_MODES[scanMode] || SCAN_MODES[DEFAULT_SCAN_MODE];
@@ -5983,7 +5394,6 @@
     : "Reading this page…";
     ui.modalThinkingUrl.textContent = modeEstimate ? `Usually about ${modeEstimate}s` : "";
     ui.stashSave.disabled = true;
-    // Reset the crawl progress bar so it doesn't briefly show the previous run
     if (ui.crawlProgress && ui.crawlProgressBar) {
       ui.crawlProgress.classList.remove("show");
       ui.crawlProgressBar.style.width = "0%";
@@ -5993,11 +5403,7 @@
     setBusy(true);
     startScanFx();
 
-    // For "My stash" scope, we ship the entire (or filtered) stash as docs so
-    // background.js can build the prompt without needing to crawl the page.
     const extraDocs = [];
-    // Stash-aware questions: if the user toggled the "related stash" pill,
-    // include those items as additional context (regardless of scope).
     if (includeRelatedStash && relatedStashCache.length && scope !== "stash") {
       relatedStashCache.forEach((it, i) => {
         extraDocs.push({
@@ -6008,15 +5414,12 @@
       });
     }
     if (scope === "stash") {
-      // Up to 50 most-recent stash items, preferring pinned + filtered view if open.
       const items = (stashOpen && stashSearch) ? getFilteredStash() : stashCache.filter((x) => !pendingRemovals.has(x.id));
-      // Cap to keep within token budget.
       const capped = items.slice(0, 50);
       capped.forEach((it, i) => {
         extraDocs.push({
           name: `List #${i + 1} · ${(it.label || it.title || "snippet").slice(0, 60)}`,
           text: it.formatted || it.text || "",
-          // Keep the URL so the answer can cite where it came from
           url: it.url || ""
         });
       });
@@ -6029,8 +5432,6 @@
     try {
       const resp = await chrome.runtime.sendMessage({
         type: "SQUEEBO_QUERY", prompt, scope,
-        // Per-query crawler settings resolved from the active scan mode.
-        // Background uses these instead of options-page defaults.
         maxPages: modeMaxPages,
         maxDepth: modeMaxDepth,
         attachedDocs: [
@@ -6045,11 +5446,9 @@
   }
 
   async function runFollowUp() {
-    if (queryInFlight) return;       // double-submit guard shared with runQuery
+    if (queryInFlight) return;       
     const text = ui.fuInput.value.trim();
     if (!text) return;
-    // Conversational save inside the answer modal — save the current answer
-    // and clear the follow-up input instead of running a follow-up query.
     if (isSaveCommand(text)) {
       ui.fuInput.value = "";
       await runConversationalSave();
@@ -6059,11 +5458,6 @@
     queryInFlight = true;
     answerQuestion = text;
 
-    // -----------------------------------------------------------------
-    // Targeted page fetch — Deep Scan drill-down.
-    // Decide BEFORE we push the user message so the matching uses the
-    // current question against scanMemory + prior turns.
-    // -----------------------------------------------------------------
     let targetedPage = null;
     let targetedError = null;
     if (hasScanMemory()) {
@@ -6080,14 +5474,10 @@
       } else {
         dlog("  matched page: none (no cached page title/URL matches query or recent turns)");
       }
-      // Only fetch when both a target AND a detail-style question are
-      // present. "What's this site about?" with a scanMemory shouldn't
-      // trigger a fetch — the conversation history already has summaries.
       if (match && isDetail) {
         const cached = getCachedFetchedPage(match.page.url);
         dlog("  cached content:",
                     cached ? `HIT (${cached.text.length} chars from ${new Date(cached.fetchedAt).toLocaleTimeString()})` : "MISS");
-        // Surface targeted-fetch UI BEFORE awaiting so the user sees it.
         ui.modalQuestion.textContent = text;
         ui.modalQuestion.classList.add("show");
         ui.modalBody.classList.remove("error");
@@ -6117,11 +5507,6 @@
       dlog("─────────────────────────────────────────────");
     }
 
-    // Build the user message. If we successfully fetched a target page,
-    // inline its fresh content as authoritative context so the LLM answers
-    // from it rather than the original truncated crawl snippet. If the
-    // fetch failed, fall back to the normal follow-up flow but surface
-    // the error inline so the user knows what happened.
     let outboundUserContent = text;
     if (targetedPage) {
       outboundUserContent =
@@ -6142,11 +5527,6 @@
 
     ui.modalBody.classList.remove("error");
     ui.modalBody.classList.add("streaming");
-    // Pick the loading copy that best matches what's actually happening:
-    //   • Targeted fetch succeeded → "Reading <page title>…"
-    //   • Targeted fetch failed    → inline error + "Falling back to cached results…"
-    //   • Memory cached, no fetch  → "Checking scanned results…"
-    //   • No memory                → "Thinking…"
     let followUpStatus;
     if (targetedPage) {
       followUpStatus = `Reading <em>${escapeHtml(targetedPage.title || targetedPage.url)}</em>…`;
@@ -6184,8 +5564,6 @@
       showError(String(e && e.message || e));
     }
   }
-  // Small helper used by the targeted-fetch badge.
-  // (escapeHtml is already defined further up — reuse that one.)
   function truncateForBadge(s) {
     const t = String(s || "");
     return t.length > 40 ? t.slice(0, 38) + "…" : t;
@@ -6195,8 +5573,6 @@
     ui.go.disabled = b;
     ui.go.textContent = b ? "Thinking…" : "Ask";
   }
-  // Rotating tips during long scans — makes the wait feel productive by
-  // surfacing small product hints. Cycles every ~4s while crawling.
   const SCAN_TIPS = [
     "Right-click any text on a page to save it to your list.",
     "Click the 📖 pill on each answer to jump to its exact source.",
@@ -6215,7 +5591,6 @@
       scanTipIdx = (scanTipIdx + 1) % SCAN_TIPS.length;
       const el = ui && ui.modalThinkingUrl;
       if (!el) return;
-      // Soft fade swap
       el.style.opacity = "0";
       setTimeout(() => {
         if (ui && ui.modalThinkingUrl) {
@@ -6232,13 +5607,11 @@
   function renderProgress(msg) {
     if (msg.stage === "crawling") {
       ui.modalThinkingText.textContent = `Reading page ${msg.current} of ${msg.max}…`;
-      // First crawl update kicks off the rotating tips
       if (!scanTipTimer && msg.max > 3) {
         ui.modalThinkingUrl.textContent = "💡 " + SCAN_TIPS[Math.floor(Math.random() * SCAN_TIPS.length)];
         ui.modalThinkingUrl.style.opacity = "0.8";
         startScanTips();
       }
-      // Visual progress bar — width tracks completion percentage
       if (ui.crawlProgress && ui.crawlProgressBar) {
         ui.crawlProgress.classList.add("show");
         const pct = Math.max(2, Math.min(100, Math.floor((msg.current / msg.max) * 100)));
@@ -6246,9 +5619,7 @@
       }
     } else if (msg.stage === "querying") {
       ui.modalThinkingText.textContent = `Reading ${msg.pageCount} page${msg.pageCount === 1 ? "" : "s"}…`;
-      // Crawl is done — keep showing a tip but stop the rotation
       stopScanTips();
-      // Crawl is done — fill the bar fully then fade it out
       if (ui.crawlProgress && ui.crawlProgressBar) {
         ui.crawlProgressBar.style.width = "100%";
         setTimeout(() => ui.crawlProgress && ui.crawlProgress.classList.remove("show"), 600);
@@ -6256,9 +5627,6 @@
     }
   }
 
-  // ====================================================================
-  // STREAMING
-  // ====================================================================
   function onStreamStart(msg) {
     setState("results");
     resetStreamRender();
@@ -6266,10 +5634,6 @@
     lastSources = msg.sources || [];
     ui.modalBody.classList.add("streaming");
     ui.modalBody.classList.remove("empty", "error");
-    // For follow-ups (no firstUserMessage), keep the "Checking scanned
-    // results…" / "Thinking…" placeholder runFollowUp() just set. For the
-    // initial query, the modal-thinking overlay handles the loading copy
-    // and modal-body can safely clear.
     if (msg.firstUserMessage) {
       ui.modalBody.innerHTML = "";
     }
@@ -6280,7 +5644,6 @@
       conversationModel = msg.model || "";
       conversationPageCount = msg.pageCount || 1;
       conversationTurnIndex = 0;
-      // Model name watermark intentionally hidden.
       ui.modalBadge.style.display = "none";
     }
   }
@@ -6342,9 +5705,6 @@
     queryInFlight = false;
     ui.stashSave.disabled = !visibleText;
     if (visibleText) conversationMessages.push({ role: "assistant", content: visibleText });
-    // Cap conversation length so very long Deep Scan sessions don't blow
-    // the LLM context window. Always keep the initial page-context message
-    // (index 0) PLUS the most recent N turns. Each "turn" = user + assistant.
     const MAX_FOLLOWUP_TURNS = 8;
     const maxMessages = 1 + MAX_FOLLOWUP_TURNS * 2;
     if (conversationMessages.length > maxMessages) {
@@ -6353,9 +5713,6 @@
       conversationMessages = [initial, ...tail];
       dlog("conversation: trimmed to", conversationMessages.length, "messages");
     }
-    // Deep Scan: snapshot what was discovered so follow-ups can show
-    // "Checking scanned results…" and we can surface a per-page memory map.
-    // We only record on the FIRST turn (turn 0) — follow-ups inherit memory.
     if (
       visibleText &&
       conversationTurnIndex === 0 &&
@@ -6377,25 +5734,11 @@
       }, 100);
     }
     blinkMascot();
-    // ⚡ Summarize & stash — auto-save the answer if user clicked the magic button
     if (autoStashOnDone && visibleText) {
       autoStashOnDone = false;
-      // Slight delay so the user sees the answer streaming in first
       setTimeout(() => saveAnswerToStash(), 600);
     }
   }
-  // Map raw error strings (often opaque server / network text) to actionable,
-  // human-readable messages. Falls back to the original string if nothing
-  // matches, so we never hide useful debugging info.
-  // ─────────────────────────────────────────────────────────────────────
-  // ERROR HANDLING — structured + recoverable
-  //
-  // Raw error strings (from background.js, fetch failures, the LLM proxy)
-  // get classified into one of a handful of named types. Each type has a
-  // template: icon, friendly title, message, and recovery actions the user
-  // can click to recover. The raw error is preserved in a collapsible
-  // "details" block for debugging without cluttering the main UI.
-  // ─────────────────────────────────────────────────────────────────────
   function classifyError(raw) {
     const s = String(raw || "").toLowerCase();
     if (!s) return "generic";
@@ -6493,8 +5836,6 @@
     }
   };
 
-  // What each recovery button does. `run` is invoked on click. The flag
-  // `primary: true` makes the button the primary action.
   function getErrorActions() {
     return {
       retry: {
@@ -6568,7 +5909,6 @@
     if (template.actions && template.actions.length) {
       const actionsRow = document.createElement("div");
       actionsRow.className = "actions";
-      // First action in the list is the primary CTA
       template.actions.forEach((key, idx) => {
         const def = actionsRegistry[key];
         if (!def) return;
@@ -6585,9 +5925,6 @@
       card.appendChild(actionsRow);
     }
 
-    // Collapsible debug details — visible only in DEBUG mode or when the
-    // raw error contains something the user might find useful (HTTP code,
-    // URL, etc.). Click "Details" to expand.
     const rawStr = String(rawErrorString || "").trim();
     if (rawStr && rawStr !== template.message) {
       const toggle = document.createElement("button");
@@ -6617,7 +5954,7 @@
     ui.modalBody.classList.remove("streaming", "empty");
     ui.modalBody.classList.add("error");
     setBusy(false); stopScanFx();
-    queryInFlight = false;     // release in-flight guard so retry works
+    queryInFlight = false;     
     if (ui.fuInput) { ui.fuInput.disabled = false; ui.fuSend.disabled = false; }
     try {
       const type = classifyError(raw);
@@ -6625,31 +5962,21 @@
       renderErrorCard(template, raw);
       dlog("error: type =", type, "| raw =", raw);
     } catch (rendererErr) {
-      // Last-ditch fallback so a broken renderer never breaks the modal
       derror("error renderer failed:", rendererErr);
       ui.modalBody.textContent = String(raw || "Something went wrong. Try again.");
     }
   }
-  // Backward-compatible plain-string mapper, kept for any callers that
-  // need just the text (e.g. toast messages, log lines).
   function friendlyError(raw) {
     const t = classifyError(raw);
     return (ERROR_TEMPLATES[t] || ERROR_TEMPLATES.generic).message;
   }
   function renderSources(_sources) {
-    // Sources list intentionally removed from the modal foot. Each verbatim
-    // quote in the answer body has its own jump-to-source pill, which makes
-    // a separate sources block redundant. The `sources` data is still passed
-    // through so it lives on `conversationSources` for follow-up context.
   }
   function blinkMascot() {
     ui.mascot.classList.add("blink");
     setTimeout(() => ui.mascot.classList.remove("blink"), 260);
   }
 
-  // ====================================================================
-  // SCAN FX
-  // ====================================================================
   let scanEl = null;
   function startScanFx() {
     stopScanFx();
@@ -6687,16 +6014,7 @@
     setTimeout(() => dead.remove(), 350);
   }
 
-  // ====================================================================
-  // HIGHLIGHTING — cross-node finder + word-skipping fuzzy + multi-item
-  // PLUS block-level expansion so Jump-to-Source highlights the WHOLE
-  // paragraph / list / table-row / blockquote / section the snippet
-  // came from, not just the matched phrase inside it.
-  // ====================================================================
 
-  // Tags considered "meaningful blocks" for jump-to-source expansion. Order
-  // matters: the climber stops at the smallest meaningful container, so list
-  // items / paragraphs / table rows take precedence over their parents.
   const SQUEEBO_BLOCK_TAGS_LEAF = new Set([
     "LI","DD","DT","TR","P","BLOCKQUOTE","FIGURE","FIGCAPTION","PRE",
     "H1","H2","H3","H4","H5","H6","SUMMARY","DETAILS","ADDRESS"
@@ -6704,18 +6022,12 @@
   const SQUEEBO_BLOCK_TAGS_CONTAINER = new Set([
     "UL","OL","DL","TABLE","TBODY","THEAD","SECTION","ARTICLE","ASIDE","MAIN","NAV","FORM"
   ]);
-  // Max text length we'll treat as a "block highlight target" — anything
-  // bigger than this is too coarse (would highlight the whole article).
   const SQUEEBO_BLOCK_MAX_CHARS = 5000;
 
-  // Module-scope: blocks that currently have our highlight band applied.
   let blockHighlights = [];
   let blockHighlightFadeTimer = 0;
   let blockHighlightClearTimer = 0;
 
-  // Inject (once) the page-level CSS for the block-highlight band. Lives in
-  // the main document so the band can paint on top of the page (Squeebo's
-  // own shadow DOM stylesheets can't reach native page elements).
   function ensureBlockHighlightStyles() {
     if (document.getElementById("squeebo-block-hl-styles")) return;
     const style = document.createElement("style");
@@ -6734,10 +6046,6 @@
         scroll-margin-top: 80px !important;
         scroll-margin-bottom: 80px !important;
         transition: outline-color 1.2s ease, box-shadow 1.2s ease !important;
-        /* Lift above siblings so the ring isn't clipped by overflow:hidden
-           parents — common on card-style layouts and recipe blogs.
-           position: relative is intentionally NOT !important so elements
-           that already use absolute/fixed positioning keep theirs. */
         position: relative;
         z-index: 2147483646 !important;
       }
@@ -6750,22 +6058,15 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  // Given the set of inline <mark> nodes that were just placed by the text
-  // matcher, walk up to find the smallest meaningful container that holds
-  // ALL of them — that's the block to highlight. Returns the chosen element
-  // or null. Adds the highlight class + schedules the auto-fade.
   function applyBlockHighlight(matchNodes) {
     ensureBlockHighlightStyles();
     if (!matchNodes || !matchNodes.length) return null;
-    // Filter to only nodes still in the DOM.
     const live = matchNodes.filter((n) => n && document.contains(n));
     if (!live.length) return null;
 
     const first = live[0];
     if (!first.parentElement) return null;
 
-    // 1. Climb to the smallest "leaf-level" meaningful container that
-    //    contains every match span. Stop early at LI/P/TR/BLOCKQUOTE/etc.
     let chosen = null;
     let current = first.parentElement;
     while (current && current !== document.body && current !== document.documentElement) {
@@ -6776,7 +6077,6 @@
           chosen = current;
           break;
         }
-        // Track a fallback that's not too huge
         const len = (current.textContent || "").length;
         if (!chosen && len > 40 && len <= SQUEEBO_BLOCK_MAX_CHARS) {
           chosen = current;
@@ -6786,11 +6086,6 @@
     }
     if (!chosen) chosen = first.parentElement;
 
-    // 2. Expand single-item containers to their parent collection when the
-    //    matches actually span multiple siblings:
-    //    a) Multiple LIs → expand to the UL/OL
-    //    b) Multiple TRs → expand to the TABLE
-    //    c) Multiple sibling Ps under the same parent → expand to the parent
     if (chosen.tagName === "LI") {
       const liSet = new Set();
       live.forEach((n) => { const li = n.closest && n.closest("li"); if (li) liSet.add(li); });
@@ -6806,8 +6101,6 @@
         if (table) chosen = table;
       }
     } else if (chosen.tagName === "P") {
-      // If multiple distinct <p> siblings under the same parent are matched,
-      // jump to their common parent.
       const pSet = new Set();
       live.forEach((n) => { const p = n.closest && n.closest("p"); if (p) pSet.add(p); });
       if (pSet.size > 1) {
@@ -6819,19 +6112,15 @@
       }
     }
 
-    // Cap: never highlight <html> / <body> / a giant page wrapper.
     if (chosen === document.body || chosen === document.documentElement) return null;
     const finalLen = (chosen.textContent || "").length;
     if (finalLen > SQUEEBO_BLOCK_MAX_CHARS * 2) {
-      // Way too big — abandon block highlight, the inline <mark> spans
-      // already convey the location.
       return null;
     }
 
     chosen.classList.add("squeebo-block-hl");
     blockHighlights.push(chosen);
 
-    // Auto-fade: 5s before fade-out begins, then 1.5s to clear classes.
     if (blockHighlightFadeTimer) clearTimeout(blockHighlightFadeTimer);
     if (blockHighlightClearTimer) clearTimeout(blockHighlightClearTimer);
     blockHighlightFadeTimer = setTimeout(() => {
@@ -6855,8 +6144,6 @@
     if (blockHighlightClearTimer) { clearTimeout(blockHighlightClearTimer); blockHighlightClearTimer = 0; }
   }
 
-  // Smoothly scroll the highlighted block to the center of the viewport.
-  // Uses scroll-margin-top from the CSS so sticky headers don't cover it.
   function scrollBlockIntoCenter(block) {
     if (!block || !block.scrollIntoView) return;
     try { block.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" }); }
@@ -6879,9 +6166,6 @@
     ui.hlClear.classList.toggle("show", lastHighlights.length > 0);
   }
 
-  // Apply quote-verification results to the pills in the modal. Pills whose
-  // verbatim text background.js could not find in source get dimmed and the
-  // tooltip is updated to explain. Click still works (graceful no-match toast).
   function applyQuoteVerifications(verifications) {
     if (!ui || !ui.modalBody || !verifications.length) return;
     const pills = ui.modalBody.querySelectorAll(".quote-jump");
@@ -6897,7 +6181,6 @@
     });
   }
 
-  // Match lists and multi-paragraph snippets one phrase at a time.
   function detectSnippetShape(text) {
     const t = String(text || "").trim();
     if (!t) return "empty";
@@ -6905,13 +6188,9 @@
     const listMarkerLines = lines.filter((l) => /^([-*•·–—]|\d+[.)])\s+/.test(l));
     if (listMarkerLines.length >= 2) return "list";
     if (/\n\s*\n/.test(t)) {
-      // Has paragraph breaks
       const paragraphs = t.split(/\n\s*\n/).filter((p) => p.trim().length >= 12);
       if (paragraphs.length >= 2) return "multi-paragraph";
     }
-    // Multi-sentence threshold — only treat as multi if there are 3+ sentences
-    // each long enough to be matchable independently. Otherwise it's prose
-    // best matched as one phrase.
     const sentences = t.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length >= 18);
     if (sentences.length >= 3) return "multi-sentence";
     return "single";
@@ -6934,10 +6213,6 @@
     return [t];
   }
 
-  // Heuristic: is this DOM node sitting inside a known "noise" area we'd
-  // rather not highlight (site nav, footer, sidebar, banner, advertisement
-  // strip, related-content rail, etc.)?  Used to prefer main-content
-  // matches when the same phrase appears in multiple places on the page.
   const NOISE_AREA_SELECTOR =
     "nav, footer, aside, [role='navigation'], [role='banner'], [role='complementary'], " +
     "[aria-hidden='true'], " +
@@ -6952,16 +6227,12 @@
     try { return !!el.closest(NOISE_AREA_SELECTOR); } catch (_) { return false; }
   }
 
-  // Drop any inline <mark> highlights that landed inside known noise areas.
-  // Done as a post-pass after multi-phrase matching so the block expander
-  // climbs only over main-content hits.
   function pruneNoiseAreaHighlights() {
     if (!lastHighlights.length) return 0;
     let pruned = 0;
     const kept = [];
     for (const mark of lastHighlights) {
       if (isInsideNoiseArea(mark)) {
-        // Unwrap the <mark> so the page text isn't visibly highlighted
         const parent = mark.parentNode;
         if (parent) {
           parent.replaceChild(document.createTextNode(mark.textContent), mark);
@@ -6976,8 +6247,6 @@
     return pruned;
   }
 
-  // Multi-phrase matcher: shape-aware splitting + per-phrase matching.
-  // Returns the total number of inline marks placed.
   function findAllPhrasesOnPage(snippet) {
     const shape = detectSnippetShape(snippet);
     const phrases = splitSnippetIntoPhrases(snippet, shape);
@@ -6993,16 +6262,12 @@
       dlog(`jump:   phrase: ${JSON.stringify(phrase.slice(0, 60))}${phrase.length > 60 ? "…" : ""} → ${added} match(es)`);
       totalHits += added;
     }
-    // Fall back to the full snippet if per-phrase splitting missed
-    // (shape detection occasionally guesses wrong on mixed content).
     if (totalHits === 0 && phrases.length > 1) {
       dlog("jump:   per-phrase split missed — trying full snippet");
       findFullPhraseOnPage(snippet);
       totalHits = lastHighlights.length;
       dlog(`jump:   full snippet: ${totalHits} match(es)`);
     }
-    // Prune matches inside noise areas (nav/footer/sidebar/ads), but only
-    // if at least one clean match would remain afterwards.
     if (totalHits > 0) {
       const noisyMarks = lastHighlights.filter(isInsideNoiseArea);
       const cleanMarks = lastHighlights.filter((m) => !isInsideNoiseArea(m));
@@ -7021,10 +6286,8 @@
     clearHighlights();
     let count = findAllPhrasesOnPage(quoteText);
     if (count === 0) {
-      // Last-resort fuzzy multi-term highlighting (different code path).
       dlog("jump:   fallback → highlightTextOnPage");
       count = highlightTextOnPage([quoteText]);
-      // Also prune fuzzy hits inside noise areas
       if (count > 0) {
         const noisy = lastHighlights.filter(isInsideNoiseArea);
         const clean = lastHighlights.filter((m) => !isInsideNoiseArea(m));
@@ -7092,16 +6355,11 @@
     flash(ui.hl, count > 0 ? `${count} match${count === 1 ? "" : "es"}` : "no matches found");
   }
 
-  // Highlights one or more terms on the page. Cross-node aware: phrases that
-  // span across element boundaries (e.g. "Saved per <strong>year</strong>")
-  // are caught because matching happens on a flat normalized representation
-  // of the page text rather than per-text-node. Walks open shadow roots too.
   function highlightTextOnPage(input) {
     const rawTerms = Array.isArray(input) ? input : [input];
     const terms = expandTerms(rawTerms);
     if (!terms.length) return 0;
 
-    // Build flat text + segments by walking all roots (body + shadow DOMs)
     const acceptText = {
       acceptNode: (n) => {
         const p = n.parentElement;
@@ -7146,7 +6404,6 @@
     }
     const lowerFlat = flat.toLowerCase();
 
-    // Collect all match ranges across all terms in the flat text
     const matches = [];
     for (const rawTerm of terms) {
       const lowerTerm = normalizeSearch(rawTerm).toLowerCase();
@@ -7155,7 +6412,6 @@
       while (true) {
         const idx = lowerFlat.indexOf(lowerTerm, from);
         if (idx < 0) break;
-        // Word-boundary check for short terms — avoid matching "ear" inside "year"
         if (lowerTerm.length < 8) {
           const before = lowerFlat[idx - 1] || "";
           const after = lowerFlat[idx + lowerTerm.length] || "";
@@ -7171,7 +6427,6 @@
     }
     if (!matches.length) { updateHlClear(); return 0; }
 
-    // Sort + merge overlapping ranges
     matches.sort((a, b) => a.start - b.start || a.end - b.end);
     const merged = [];
     for (const m of matches) {
@@ -7182,9 +6437,7 @@
       }
     }
 
-    // Group ranges per text node, then split each node once with all its ranges.
-    // (Splitting the node first and then doing more matches breaks the segments map.)
-    const perNode = new Map(); // node -> [[origStart, origEnd], ...]
+    const perNode = new Map(); 
     for (const seg of segments) {
       const segEnd = seg.flatStart + seg.length;
       const ranges = [];
@@ -7203,7 +6456,6 @@
       if (ranges.length) perNode.set(seg.node, ranges);
     }
 
-    // Apply highlights — one fragment swap per node
     for (const [node, ranges] of perNode) {
       if (!node.parentNode) continue;
       const text = node.nodeValue;
@@ -7277,9 +6529,6 @@
     return out.slice(0, 16);
   }
 
-  // Yields document.body and every accessible shadow root in the page so the
-  // finder can highlight inside web components (Twitter/X, ChatGPT, Reddit
-  // new design, etc.). Excludes Squeebo's own shadow host.
   function* allTextWalkRoots() {
     yield document.body;
     if (!document.body) return;
@@ -7290,24 +6539,16 @@
     }
   }
 
-  // Cross-node phrase finder
-  // Per-char normalization. Returns "" to drop the char (invisible/zero-width),
-  // " " to treat as space, or N>=1 char strings (ligatures expand to multi-char).
   function normChar(c) {
-    // Drop invisible / zero-width chars entirely
     if (c === "​" || c === "‌" || c === "‍" ||
         c === "‎" || c === "‏" || c === "⁠" ||
         c === "﻿" || c === "­" || c === "͏") return "";
-    // Non-breaking space → regular space
     if (c === " " || c === " " || c === " ") return " ";
     if (c === " ") return " ";
-    // Smart quotes
     if (c === "‘" || c === "’" || c === "ʼ" || c === "‚") return "'";
     if (c === "“" || c === "”" || c === "„") return '"';
-    // Dashes
     if (c === "–" || c === "—" || c === "−") return "-";
     if (c === "…") return "...";
-    // Ligatures — common ones baked into typeset / publishing-style HTML
     if (c === "ﬀ") return "ff";
     if (c === "ﬁ") return "fi";
     if (c === "ﬂ") return "fl";
@@ -7328,7 +6569,7 @@
     let lastSpace = false;
     for (let i = 0; i < s.length; i++) {
       const n = normChar(s[i]);
-      if (n === "") continue; // dropped invisible char
+      if (n === "") continue; 
       if (/\s/.test(n)) {
         if (!lastSpace && out.length > 0) out += " ";
         lastSpace = true;
@@ -7357,7 +6598,6 @@
 
     let flat = "";
     const segments = [];
-    // Walk document.body AND every open shadow root in the page
     for (const root of allTextWalkRoots()) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, acceptText);
       while (walker.nextNode()) {
@@ -7371,7 +6611,7 @@
       let lastWasSpace = false;
       for (let i = 0; i < text.length; i++) {
         const c = normChar(text[i]);
-        if (c === "") continue; // dropped invisible char — don't reset lastWasSpace
+        if (c === "") continue; 
         if (/\s/.test(c)) {
           if (!lastWasSpace && normNode.length > 0) {
             normNode += " "; map.push(i);
@@ -7497,9 +6737,6 @@
     return true;
   }
 
-  // ====================================================================
-  // POSITION PERSISTENCE
-  // ====================================================================
   function savePos() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
@@ -7518,14 +6755,6 @@
     } catch (_) {}
   }
 
-  // ====================================================================
-  // GENERIC DRAG-AND-DROP — used by the centered chatbox and the mini handle
-  // ====================================================================
-  // Wires pointer-event drag from `handle` → moves `target` (a position:fixed
-  // element). Skips drag when the cursor is on an interactive child. Persists
-  // final position to localStorage under `storageKey`. The returned object's
-  // wasDragged() lets click handlers skip "click" events that were actually
-  // the end of a drag gesture (pointermove > 4px).
   function makeDraggable(opts) {
     const { target, handle, storageKey, isInteractive } = opts;
     let drag = null;
@@ -7537,7 +6766,6 @@
       target.style.bottom = "auto";
       target.style.transform = "none";
     }
-    // Restore saved position
     try {
       const raw = localStorage.getItem(storageKey);
       if (raw) {
@@ -7569,7 +6797,6 @@
       const rect = target.getBoundingClientRect();
       let left = e.clientX - drag.offsetX;
       let top  = e.clientY - drag.offsetY;
-      // Keep at least 60px of the target on-screen so it can't drag fully off
       left = Math.max(-(rect.width - 60), Math.min(window.innerWidth - 60, left));
       top  = Math.max(0, Math.min(window.innerHeight - 40, top));
       applyPosition(left, top);

@@ -1,14 +1,6 @@
-// Squeebo background service worker — v0.9.8
-// (overlay toggle, streaming Claude calls, smart routing, file://, PDF
-//  drop, recent prompts, stash via context menu, conversation follow-ups,
-//  proxy-server support)
 
-// Provider credentials are configured on the Vercel server.
 const PROXY_URL = "https://proxy.example.invalid/api/chat";
 
-// Verbose service-worker logs. Off by default for beta — flip to true while
-// debugging the crawler, targeted fetcher, or proxy flow. The chrome://extensions
-// service worker DevTools console is where these appear when enabled.
 const SQUEEBO_DEBUG = false;
 const dlog = SQUEEBO_DEBUG ? console.log.bind(console, "[Squeebo bg]") : () => {};
 const dwarn = SQUEEBO_DEBUG ? console.warn.bind(console, "[Squeebo bg]") : () => {};
@@ -19,13 +11,10 @@ const SONNET = "claude-sonnet-4-6";
 const DEFAULT_MAX_PAGES = 10;
 const DEFAULT_MAX_DEPTH = 2;
 const FETCH_TIMEOUT_MS = 8000;
-const PER_PAGE_CHAR_LIMIT = 15000;       // modern Claude handles big inputs easily
+const PER_PAGE_CHAR_LIMIT = 15000;       
 const TOTAL_CONTEXT_CHAR_LIMIT = 75000;
 const CRAWL_CONCURRENCY = 5;
 
-// ---------------------------------------------------------------------
-// Toolbar click → toggle overlay in active tab
-// ---------------------------------------------------------------------
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab?.id) return;
   await ensureContentScript(tab.id);
@@ -33,11 +22,6 @@ chrome.action.onClicked.addListener(async (tab) => {
   catch (e) { console.warn("Squeebo couldn't open here:", e); }
 });
 
-// ---------------------------------------------------------------------
-// Right-click → "Save selection to Squeebo's stash"
-// Re-registers on install, browser startup, AND immediately on SW spin-up
-// to survive MV3 service-worker idle/restarts.
-// ---------------------------------------------------------------------
 function registerContextMenu() {
   try {
     chrome.contextMenus.removeAll(() => {
@@ -60,9 +44,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const plainFallback = (info.selectionText || "").trim();
   if (plainFallback.length < 5) return;
 
-  // Ask content.js for the FORMATTED selection (preserves bullets, headings,
-  // bold, etc.). Falls back to flat plain-text from the menu if content can't
-  // be reached.
   let text = plainFallback;
   let formatted = "";
   let sourceMeta = null;
@@ -94,8 +75,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// Stash 2.0: items carry id/tags/pinned; cap is 200 unpinned (pinned items are
-// exempt). Dedupe normalizes whitespace + smart quotes so near-duplicates fold.
 const STASH_CAP = 200;
 function genStashId() {
   return "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -137,24 +116,19 @@ async function addToStash(item) {
   const filtered = migrated.filter((x) => normalizeStashKey(x.formatted || x.text) !== key);
   const updated = pruneStashToCap([newItem, ...filtered]);
   await chrome.storage.local.set({ stash: updated });
-  // Fire-and-forget AI suggestion. Updates the item's label/tags in storage
-  // a moment later if it succeeds; silently no-ops on failure.
   suggestLabelAndTags(newItem.id).catch(() => {});
 }
 
-// Calls Haiku to get a short label + 2-3 tags for a stash item.
-// Updates the item in storage in place unless the user already typed a label.
 async function suggestLabelAndTags(itemId) {
   const { stash = [], stashAutoTagDisabled = false } = await chrome.storage.local.get(["stash", "stashAutoTagDisabled"]);
   if (stashAutoTagDisabled) return;
   const item = stash.find((x) => x.id === itemId);
   if (!item) return;
-  // Skip if user already labeled it (e.g. saved from a Squeebo answer with Q: label)
   const hasLabel = item.label && item.label.trim().length > 0;
   const hasTags = Array.isArray(item.tags) && item.tags.length > 0;
-  if (hasLabel && hasTags) return; // nothing to suggest
+  if (hasLabel && hasTags) return; 
   const body = (item.text || "").slice(0, 4000);
-  if (body.length < 30) return; // too short to bother
+  if (body.length < 30) return; 
 
   const sys = [
     "You suggest a short title and tags for a saved text snippet.",
@@ -175,7 +149,6 @@ async function suggestLabelAndTags(itemId) {
   });
   if (!resp.ok) return;
   const text = (json && json.content && json.content[0] && json.content[0].text) || "";
-  // Parse the JSON line. Be tolerant of code-fence wrappers.
   const cleaned = text.replace(/```json|```/g, "").trim();
   let parsed;
   try { parsed = JSON.parse(cleaned); } catch (_) { return; }
@@ -185,16 +158,11 @@ async function suggestLabelAndTags(itemId) {
   tags = tags.map((t) => String(t).trim().toLowerCase().replace(/^#/, "").slice(0, 32))
              .filter((t) => t.length > 0)
              .slice(0, 4);
-  // Re-read stash in case it changed mid-flight
   const fresh = await chrome.storage.local.get("stash");
   const list = fresh.stash || [];
   const idx = list.findIndex((x) => x.id === itemId);
   if (idx < 0) return;
-  // Don't overwrite user-typed values that may have been added since
   if (!list[idx].label && label) list[idx].label = label;
-  // Tags are no longer surfaced in the UI — keeping them off keeps the data
-  // model clean. Restore the line below if you re-enable tag UI:
-  //   if ((!list[idx].tags || list[idx].tags.length === 0) && tags.length) list[idx].tags = tags;
   await chrome.storage.local.set({ stash: list });
 }
 
@@ -215,8 +183,6 @@ async function ensureContentScript(tabId) {
   }
 }
 
-// Serialize history changes across tabs so simultaneous answers and deletes
-// do not overwrite each other.
 const HISTORY_LIMIT = 60;
 let pendingHistoryWrite = Promise.resolve();
 
@@ -262,9 +228,6 @@ function historyHostname(value) {
   }
 }
 
-// ---------------------------------------------------------------------
-// Message router
-// ---------------------------------------------------------------------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
@@ -292,12 +255,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  // Targeted single-page fetch for Deep Scan follow-ups.
-  // Content script identifies a cached page the user is drilling into and
-  // asks us to fetch+extract just that URL. Uses the existing fetchAndExtract
-  // helper so noise stripping, structured-data extraction, and readability
-  // scoring all stay consistent with the initial crawl. Reuses the simple
-  // in-memory cache below so the same URL isn't re-fetched within a session.
   if (msg.type === "SQUEEBO_FETCH_PAGE") {
     handleFetchPage(msg.url, msg.force, sender.tab?.url).then(sendResponse).catch((err) => {
       sendResponse({ ok: false, error: String(err && err.message || err) });
@@ -306,12 +263,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-// Service-worker-scoped cache for targeted page fetches. MV3 service workers
-// CAN be torn down between events, so this isn't permanent — but within a
-// session of back-to-back follow-ups, it prevents pointless re-fetches and
-// makes the second/third drill-down feel instant.
 const TARGETED_FETCH_CACHE = new Map();
-const TARGETED_FETCH_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const TARGETED_FETCH_TTL_MS = 30 * 60 * 1000; 
 
 async function handleFetchPage(url, force, tabUrl) {
   if (!url || typeof url !== "string") {
@@ -328,7 +281,6 @@ async function handleFetchPage(url, force, tabUrl) {
     return { ok: false, error: "Follow-up page must be on the current site." };
   }
 
-  // Session cache check
   const cached = TARGETED_FETCH_CACHE.get(url);
   if (!force && cached && (Date.now() - cached.fetchedAt) < TARGETED_FETCH_TTL_MS) {
     dlog("Targeted fetch cache HIT:", url, "→", cached.page.text.length, "chars");
@@ -376,23 +328,15 @@ async function handleOpenAndHighlight(url, text) {
   chrome.tabs.create({ url });
 }
 
-// ---------------------------------------------------------------------
-// Query handling — initial query OR follow-up in an existing conversation
-// ---------------------------------------------------------------------
 async function handleQuery(msg, sender) {
   const settings = await getSettings();
   const tabId = sender?.tab?.id;
   const isFollowUp = !!msg.isFollowUp;
 
-  // Follow-up: use the conversation history (already includes page context in
-  // the first user message). No re-snapshotting.
   if (isFollowUp && Array.isArray(msg.messages) && msg.messages.length) {
     saveRecentPrompt(lastUserContent(msg.messages) || "").catch(() => {});
     const model = msg.model || HAIKU;
     postProgress(tabId, { stage: "querying", pageCount: msg.pageCount || 1, model, isFollowUp: true });
-    // Follow-up flow: we don't have the page text in scope here (it lived in
-    // the prior turn). Skip quote validation; the original answer was already
-    // validated when it streamed.
     streamFromClaude({
       model, messages: msg.messages, tabId,
       sources: msg.sources || []
@@ -402,12 +346,9 @@ async function handleQuery(msg, sender) {
     return { ok: true, streaming: true };
   }
 
-  // Initial query: snapshot or crawl, then build first user message
   const { prompt, scope, attachedDocs } = msg;
   const tab = tabId ? await chrome.tabs.get(tabId) : await getActiveTab();
 
-  // "stash" scope skips the page snapshot — we use the user's stash items as
-  // the entire context. The tab can be a chrome:// or about:blank page; that's fine.
   const isStashScope = scope === "stash";
 
   if (!isStashScope && (!tab || !tab.url || !/^(https?|file):/.test(tab.url))) {
@@ -416,8 +357,6 @@ async function handleQuery(msg, sender) {
 
   postProgress(tabId, { stage: "starting", scope });
 
-  // Per-query crawler settings override the options-page defaults when the
-  // frontend passes them (scan-mode mapping). Falls back to settings otherwise.
   const effectiveSettings = {
     ...settings,
     maxPages: Number.isFinite(msg.maxPages) ? msg.maxPages : settings.maxPages,
@@ -426,7 +365,6 @@ async function handleQuery(msg, sender) {
 
   let pages = [];
   if (isStashScope) {
-    // No crawl, no snapshot — just the attached stash items
   } else if (scope === "site") {
     pages = await crawlSite(tab, effectiveSettings, tabId);
   } else {
@@ -436,7 +374,6 @@ async function handleQuery(msg, sender) {
 
   if (Array.isArray(attachedDocs) && attachedDocs.length) {
     attachedDocs.forEach((d) => {
-      // For stash items, use the original page URL so jump-to-source works.
       const url = d.url || ("attached://" + (d.name || "document"));
       pages.push({
         url,
@@ -453,7 +390,6 @@ async function handleQuery(msg, sender) {
       : "Couldn't extract any text from this page or attachments." };
   }
 
-  // Rank site results by TF-IDF overlap and keep the seven most relevant pages.
   if (scope === "site" && pages.length > 7) {
     pages = rankPagesByQuery(prompt, pages, 7);
   }
@@ -464,7 +400,6 @@ async function handleQuery(msg, sender) {
   const sources = pages.map((p) => ({ url: p.url, title: p.title }));
   postProgress(tabId, { stage: "querying", pageCount: pages.length, model });
 
-  // Build the first user message: page context + the question
   const docBlocks = pages.map((p, i) =>
     `<page index="${i + 1}" url="${escapeAttr(p.url)}" title="${escapeAttr(p.title)}">\n${p.text}\n</page>`
   ).join("\n\n");
@@ -472,8 +407,6 @@ async function handleQuery(msg, sender) {
     `Here are the page(s) and attached document(s) for this conversation:\n\n${docBlocks}\n\n` +
     `User's question:\n${prompt}`;
 
-  // Tell content.js the stream is starting + ship sources + the first message
-  // so it can build conversation history for follow-ups.
   chrome.tabs.sendMessage(tabId, {
     type: "SQUEEBO_STREAM_START",
     sources, model, firstUserMessage, pageCount: pages.length
@@ -518,9 +451,6 @@ async function getSettings() {
   });
 }
 
-// ---------------------------------------------------------------------
-// Snapshot the active tab via the content script
-// ---------------------------------------------------------------------
 async function snapshotTab(tabId, includeLinks = true) {
   try {
     await ensureContentScript(tabId);
@@ -533,17 +463,6 @@ async function snapshotTab(tabId, includeLinks = true) {
   return null;
 }
 
-// ---------------------------------------------------------------------
-// Whole-site crawl: BFS with concurrency, BFS depth cap
-// ---------------------------------------------------------------------
-// ---------------------------------------------------------------------
-// LINK PRIORITY SCORING — used by crawlSite to pick high-value content
-// pages first instead of plain BFS order. The problem we're solving:
-// when the seed page is an archive/index (a recipe list, a docs index,
-// a blog archive), it links to dozens of pages. Vanilla BFS may burn
-// budget on /about, /contact, /privacy before reaching any actual content.
-// Scoring biases the queue toward URLs that LOOK like content pages.
-// ---------------------------------------------------------------------
 const CONTENT_PATH_PATTERNS = [
   /\/recipes?\//i, /\/articles?\//i, /\/posts?\//i, /\/guides?\//i,
   /\/docs?\//i, /\/help\//i, /\/support\//i, /\/products?\//i,
@@ -559,7 +478,7 @@ const ANTI_CONTENT_PATTERNS = [
   /\/(search|tag|tags|author|authors|user|users|admin|category|categories)(\/?$)/i,
   /\/(rss|feed|sitemap|robots|opensearch)(\.|$)/i,
   /\/(advertis|donate|press|careers?|jobs?|investors?|media)(\/|$)/i,
-  /\/page\/\d+/i,                  // pagination
+  /\/page\/\d+/i,                  
   /\?page=\d+/i,
   /\.(png|jpe?g|gif|webp|svg|pdf|zip|mp4|mp3|css|js|json|xml)(\?|$)/i
 ];
@@ -572,23 +491,19 @@ function scoreLinkPriority(url, opts) {
   const path = parsed.pathname || "/";
   const reasons = [];
 
-  // ANTI-PATTERNS — disqualify boilerplate first
   for (const re of ANTI_CONTENT_PATTERNS) {
     if (re.test(path)) {
       return { score: -100, reason: "anti-pattern: " + re.source.slice(0, 30) };
     }
   }
-  // Homepage / bare paths
   if (path === "/" || /^\/index\.html?$/i.test(path)) {
     return { score: -100, reason: "homepage" };
   }
 
-  // CONTENT PATH PATTERNS — biggest positive signal
   for (const re of CONTENT_PATH_PATTERNS) {
     if (re.test(path)) { score += 4; reasons.push("content-path"); break; }
   }
 
-  // SLUG SHAPE — multi-word kebab-case is almost always content
   const segments = path.split("/").filter(Boolean);
   if (segments.length > 0) {
     const last = segments[segments.length - 1];
@@ -600,13 +515,10 @@ function scoreLinkPriority(url, opts) {
     if (segments.length >= 2) { score += 1; reasons.push("nested-path"); }
   }
 
-  // ARCHIVE PREFIX BONUS — if we detected the seed is an archive over a
-  // common prefix (e.g. /recipes/), boost links that match.
   if (opts && opts.archivePrefix && path.startsWith(opts.archivePrefix)) {
     score += 3; reasons.push("archive-prefix");
   }
 
-  // Soft penalty: query strings often = sort/filter UI, not content
   if (parsed.search && parsed.search.length > 1) {
     score -= 1; reasons.push("query-string");
   }
@@ -614,9 +526,6 @@ function scoreLinkPriority(url, opts) {
   return { score, reason: reasons.join(",") || "no-signal" };
 }
 
-// Detect whether the seed page is an archive/index — i.e. links to many
-// pages sharing a common path prefix. If so, return that prefix so the
-// scorer can boost matching child links.
 function detectArchivePrefix(links) {
   if (!links || links.length < 5) return null;
   const counts = new Map();
@@ -624,7 +533,6 @@ function detectArchivePrefix(links) {
     try {
       const parts = new URL(u).pathname.split("/").filter(Boolean);
       if (parts.length === 0) return;
-      // Top-level prefix /<first>/ — e.g. /recipes/
       const prefix = "/" + parts[0] + "/";
       counts.set(prefix, (counts.get(prefix) || 0) + 1);
     } catch (_) {}
@@ -633,13 +541,10 @@ function detectArchivePrefix(links) {
   for (const [prefix, count] of counts) {
     if (count > bestCount && count >= 5) { bestCount = count; best = prefix; }
   }
-  // Don't treat "/" or trivially-shallow prefixes as archives
   if (!best || best === "/") return null;
   return best;
 }
 
-// Insert items into a priority queue (sorted by score desc, depth asc as
-// tiebreaker so we explore shallow pages before deep ones at equal score).
 function priorityInsert(queue, items) {
   for (const item of items) queue.push(item);
   queue.sort((a, b) => (b.score - a.score) || (a.depth - b.depth));
@@ -653,13 +558,12 @@ async function crawlSite(seedTab, settings, tabId) {
   const collected = [seed];
   let totalChars = seed.text.length;
 
-  // Stats for debug logging
   let stats = {
     seedUrl: seed.url,
     seedLinks: (seed.links || []).length,
     sitemapDiscovered: 0,
     discovered: 0,
-    fetched: 1,                   // seed counts
+    fetched: 1,                   
     skippedAntiPattern: 0,
     skippedLowScore: 0,
     skippedDepth: 0,
@@ -669,9 +573,6 @@ async function crawlSite(seedTab, settings, tabId) {
     totalChars: seed.text.length
   };
 
-  // SITEMAP-SEEDED CRAWL — lots of meaningful content isn't linked from the
-  // homepage but IS in /sitemap.xml. Fetch it (best-effort, ignore failures)
-  // and feed up to 30 sitemap URLs into the priority queue.
   const sitemapUrls = await fetchSitemapUrls(origin).catch(() => []);
   const sitemapInOrigin = sitemapUrls
     .filter((u) => safeOrigin(u) === origin)
@@ -679,8 +580,6 @@ async function crawlSite(seedTab, settings, tabId) {
     .slice(0, 30);
   stats.sitemapDiscovered = sitemapInOrigin.length;
 
-  // ARCHIVE DETECTION — if the seed page links to many pages sharing a
-  // common prefix, that's our content section. Boost matching links.
   const seedLinksInOrigin = (seed.links || []).filter((u) => safeOrigin(u) === origin);
   const archivePrefix = detectArchivePrefix(seedLinksInOrigin)
     || detectArchivePrefix(sitemapInOrigin);
@@ -690,7 +589,6 @@ async function crawlSite(seedTab, settings, tabId) {
                 "→ child links under this prefix will be prioritized");
   }
 
-  // Build initial scored queue
   const queue = [];
   const initialCandidates = [
     ...sitemapInOrigin.map((u) => ({ url: u, source: "sitemap" })),
@@ -794,10 +692,6 @@ async function crawlSite(seedTab, settings, tabId) {
 
 function safeOrigin(u) { try { return new URL(u).origin; } catch (_) { return null; } }
 
-// Best-effort fetch of /sitemap.xml (and the sitemap-index format that
-// contains links to other sitemaps). Returns up to ~300 URLs or [] on any
-// failure. Used to seed the BFS crawler so we discover content that isn't
-// reachable from the page's visible links.
 async function fetchSitemapUrls(origin) {
   const candidates = [
     origin + "/sitemap.xml",
@@ -813,19 +707,14 @@ async function fetchSitemapUrls(origin) {
       if (!resp.ok) continue;
       const body = await resp.text();
       if (!body) continue;
-      // .txt sitemap = one URL per line
       if (url.endsWith(".txt")) {
         return body.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 300);
       }
-      // XML sitemap or sitemap index: pull all <loc>...</loc>
       const locs = Array.from(body.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)).map((m) => m[1]);
       if (!locs.length) continue;
-      // If this is a sitemap-INDEX (locs point at other sitemaps), recurse
-      // one level to grab their URLs. Cap at 3 sub-sitemaps to bound work.
       const sitemapEntries = locs.filter((u) => /sitemap.*\.xml/i.test(u));
       const subSitemaps = sitemapEntries.filter((u) => safeOrigin(u) === origin).slice(0, 3);
       if (sitemapEntries.length === locs.length) {
-        // Pure sitemap index — fetch each child
         const subResults = await Promise.all(subSitemaps.map(async (subUrl) => {
           try {
             const c2 = new AbortController();
@@ -840,7 +729,7 @@ async function fetchSitemapUrls(origin) {
         return subResults.flat().slice(0, 300);
       }
       return locs.slice(0, 300);
-    } catch (_) { /* try next candidate */ }
+    } catch (_) {  }
   }
   return [];
 }
@@ -872,8 +761,6 @@ function parseHtml(url, html) {
   try {
     if (typeof DOMParser !== "undefined") {
       const doc = new DOMParser().parseFromString(html, "text/html");
-      // Pull JSON-LD BEFORE stripNoise removes script tags. Append to the
-      // page text as <structured-data> so Claude has clean schema fields.
       let structured = "";
       try {
         const blocks = doc.querySelectorAll('script[type="application/ld+json"]');
@@ -913,7 +800,6 @@ function parseHtml(url, html) {
       return { url, title, text: smartTruncate(text, PER_PAGE_CHAR_LIMIT), links };
     }
   } catch (_) {}
-  // Fallback: brute regex strip
   const stripped = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -963,9 +849,6 @@ function pickReadableRoot(doc) {
   return best;
 }
 
-// Smart truncation: keep head + middle + tail when content exceeds the limit.
-// Many articles bury key info in the middle (e.g. medication lists), so dropping
-// just the middle (as earlier versions did) was lossy.
 function smartTruncate(s, limit) {
   if (!s) return "";
   if (s.length <= limit) return s;
@@ -981,9 +864,6 @@ function smartTruncate(s, limit) {
   return head + marker + middle + marker + tail;
 }
 
-// ---------------------------------------------------------------------
-// Streaming Claude call (or proxy)
-// ---------------------------------------------------------------------
 async function streamFromClaude({ model, messages, tabId, sources, sendStartMessage, pages }) {
   const system = [
     "You are Squeebo, a friendly squid that helps the user find exactly what they're looking for inside the documents they're reading.",
@@ -1033,7 +913,6 @@ async function streamFromClaude({ model, messages, tabId, sources, sendStartMess
     "> Analysts at S&P expect lithium prices to climb past $40,000 per ton by Q3 2027 as electric vehicle production accelerates faster than new mines can come online."
   ].join("\n");
 
-  // Route: proxy if configured, else direct to Anthropic
   const resp = await fetch(PROXY_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1059,8 +938,6 @@ async function streamFromClaude({ model, messages, tabId, sources, sendStartMess
   const fullAnswer = (json.content && json.content[0] && json.content[0].text) || json.reply || "";
   chrome.tabs.sendMessage(tabId, { type: "SQUEEBO_STREAM_CHUNK", text: fullAnswer }).catch(() => {});
 
-  // Validate verbatim quotes against the source pages we sent to Claude.
-  // Pills that don't match get dimmed in the UI ("couldn't verify").
   if (pages && pages.length && fullAnswer) {
     try {
       const verifications = validateAnswerQuotes(fullAnswer, pages);
@@ -1079,10 +956,6 @@ function escapeAttr(s) {
   return String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
-// ---------------------------------------------------------------------
-// TF-IDF page ranking — score pages by query relevance, keep top N.
-// The seed page (idx 0) is always preserved as anchor context.
-// ---------------------------------------------------------------------
 const RANK_STOPWORDS = new Set([
   "the","a","an","and","or","but","is","are","was","were","be","been","being",
   "has","have","had","do","does","did","will","would","could","should","can",
@@ -1098,21 +971,15 @@ function tokenizeForRank(text) {
     .split(/\s+/)
     .filter((t) => t.length >= 3 && !RANK_STOPWORDS.has(t));
 }
-// ---------------------------------------------------------------------
-// Quote validation — after the answer streams, verify each `> verbatim`
-// blockquote actually appears in source. Returns [{ text, verified, score }]
-// in the order they appeared in the answer (so the Nth result maps to the
-// Nth pill in the UI).
-// ---------------------------------------------------------------------
 function normalizeForQuoteMatch(s) {
   return String(s || "")
     .toLowerCase()
-    .replace(/[­​-‏⁠﻿]/g, "") // strip invisible
-    .replace(/[‘’ʼ‚]/g, "'")       // smart quotes
+    .replace(/[­​-‏⁠﻿]/g, "") 
+    .replace(/[‘’ʼ‚]/g, "'")       
     .replace(/[“”„]/g, '"')
-    .replace(/[–—−]/g, "-")             // dashes
+    .replace(/[–—−]/g, "-")             
     .replace(/…/g, "...")
-    .replace(/ﬁ/g, "fi").replace(/ﬂ/g, "fl") // ligatures
+    .replace(/ﬁ/g, "fi").replace(/ﬂ/g, "fl") 
     .replace(/ﬀ/g, "ff").replace(/ﬃ/g, "ffi").replace(/ﬄ/g, "ffl")
     .replace(/\s+/g, " ")
     .trim();
@@ -1121,7 +988,6 @@ function extractQuotesFromMarkdown(md) {
   const out = [];
   const lines = String(md || "").split("\n");
   let cur = null;
-  // Concatenate consecutive > lines into a single quote block.
   for (const line of lines) {
     const m = line.match(/^>\s?(.*)$/);
     if (m) {
@@ -1146,9 +1012,7 @@ function validateAnswerQuotes(answerMd, pages) {
   return quotes.map((q) => {
     const norm = normalizeForQuoteMatch(q);
     if (norm.length < 8) return { text: q, verified: false, score: 0 };
-    // Exact substring match — high confidence
     if (haystack.includes(norm)) return { text: q, verified: true, score: 1 };
-    // Partial: count significant-word hits in haystack
     const words = norm.split(" ").filter((w) => w.length >= 4);
     if (words.length < 3) return { text: q, verified: false, score: 0 };
     let hits = 0;
@@ -1162,7 +1026,6 @@ function rankPagesByQuery(query, pages, topN) {
   if (!pages || pages.length <= topN) return pages;
   const queryTokens = tokenizeForRank(query);
   if (queryTokens.length === 0) return pages.slice(0, topN);
-  // Build doc-frequency table for IDF
   const docCount = pages.length;
   const docFreq = Object.create(null);
   const pageTokens = pages.map((p) => {
@@ -1173,7 +1036,6 @@ function rankPagesByQuery(query, pages, topN) {
     }
     return tokens;
   });
-  // Score each page
   const scored = pages.map((page, i) => {
     const tokens = pageTokens[i];
     if (!tokens.length) return { page, score: 0, idx: i };
@@ -1185,16 +1047,12 @@ function rankPagesByQuery(query, pages, topN) {
       if (!f) continue;
       const idf = Math.log(1 + (docCount / (docFreq[qt] || 1)));
       score += (f / tokens.length) * idf;
-      // Bonus for matches in title
       if ((page.title || "").toLowerCase().includes(qt)) score += 0.5;
     }
     return { page, score, idx: i };
   });
-  // ALWAYS include the seed page (idx 0) — it's the user's anchor context.
-  // Even if its score is low, dropping it would feel weird.
   const seed = scored[0];
   const rest = scored.slice(1).sort((a, b) => b.score - a.score);
   const top = [seed, ...rest.slice(0, topN - 1)];
-  // Return in original crawl order so context still flows naturally
   return top.sort((a, b) => a.idx - b.idx).map((s) => s.page);
 }

@@ -3,8 +3,6 @@
 <head>
   <meta charset="utf-8" />
   <title>Squeebo settings</title>
-  <!-- Synchronous early theme — runs before <body> paints so dark-mode users
-       never see a white flash. Pulls from chrome.storage.local "theme". -->
   <script>
     (function () {
       try {
@@ -15,7 +13,7 @@
                  : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
           document.documentElement.setAttribute("data-theme", eff);
         });
-      } catch (e) { /* storage unavailable — falls back to light */ }
+      } catch (e) {  }
     })();
   </script>
   <style>
@@ -126,7 +124,6 @@
     .saved.show { opacity: 1; }
     .footer { margin-top: 32px; font-size: 11px; color: var(--text-faint); text-align: right; }
 
-    /* Theme picker — 3 chip buttons for Light / Dark / System */
     .theme-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -156,10 +153,6 @@
     .theme-chip .icon { font-size: 18px; line-height: 1; }
     .theme-chip .label { font-size: 12px; }
 
-    /* ─── Polish layer ─────────────────────────────────────────────
-       Smoother transitions, subtle press feedback, depth shadows.
-       Reduced-motion query at the bottom disables all motion.
-       ─────────────────────────────────────────────────────────────── */
     :root {
       --ease:        cubic-bezier(0.2, 0.8, 0.2, 1);
       --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -178,7 +171,6 @@
     .mode-card:hover { transform: translateY(-1px); }
     .mode-card:active { transform: translateY(0) scale(0.99); }
 
-    /* Visible focus ring for keyboard navigation */
     button:focus-visible, .theme-chip:focus-visible,
     .mode-card:focus-visible, input:focus-visible {
       outline: 2px solid var(--primary);
